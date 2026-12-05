@@ -1,0 +1,1029 @@
+# Kipo Créditos — plan maestro
+
+Módulo de préstamos, cobros y capital de socios, construido dentro de Kipo pero
+separable. Pensado para operar hoy como prestamista pequeño y crecer a micro
+cooperativa.
+
+Este documento es la referencia de implementación. Lo escribe la fase de diseño
+(Opus) y lo ejecuta la fase de construcción (Sonnet). **Si algo de aquí choca con
+lo que encuentres al implementar, no improvises: anota la discrepancia en la
+sección 16 y decide con el dueño del producto.**
+
+---
+
+## 0. Resumen en una página
+
+**Qué es.** Una segunda app dentro de Kipo, "Kipo Créditos", para:
+
+- Guardar la ficha de cada cliente (datos personales, documentos, historial).
+- Crear préstamos con su tabla de pagos (francés, alemán o interés flat; semanal,
+  quincenal o mensual), con la tasa efectiva anual (TEA) siempre visible.
+- Registrar pagos de cuota, abonos a capital y liquidaciones, con recibo.
+- Llevar el capital de los socios (aportes y retiros) y la caja disponible.
+- Calcular rendimientos anuales de la cartera y repartir utilidades entre socios
+  de forma proporcional y justa (por capital-días).
+
+**Las cinco decisiones de arquitectura que sostienen todo:**
+
+1. **Base de datos aislada.** Todo vive en dos esquemas propios de Postgres:
+   `lending` (tablas, nunca expuesto por la API) y `lending_api` (solo vistas y
+   funciones RPC). Cero llaves foráneas hacia las tablas de Kipo; el único punto
+   de contacto es `auth.users` (la identidad). Separarlo de Kipo es copiar esos
+   dos esquemas y los usuarios.
+2. **El servidor manda en el dinero.** El cliente (la app) nunca escribe tablas ni
+   hace aritmética de dinero. Todo cálculo (tabla de pagos, mora, reparto de un
+   pago, rendimientos) ocurre en funciones SQL dentro de una transacción. La app
+   pide vistas previas ("preview") y confirma.
+3. **Libro contable de partida doble, solo de anexado.** Cada movimiento de dinero
+   genera un asiento balanceado (debe = haber). Nada se edita ni se borra: un
+   error se corrige con un asiento de reversa. Los saldos, la caja y las
+   utilidades se derivan del libro, así siempre cuadran y son auditables.
+4. **Seguridad por capas.** RLS en todas las tablas, roles por organización,
+   doble autorización para operaciones sensibles, MFA obligatorio, idempotencia
+   en cada operación (un pago no se registra dos veces aunque se repita el
+   envío), bitácora inmutable y cierre de períodos.
+5. **Frontera de código verificable.** El código del módulo vive en
+   `mobile/src/lending/` y solo puede importar de `mobile/src/platform/` y
+   `mobile/src/ui/`. Un script en `npm run check` rompe el build si alguien cruza
+   la frontera.
+
+**Fases** (sección 13): F0 cimientos → F1 clientes y productos → F2 libro
+contable, socios y caja → F3 préstamos y desembolso → F4 pagos → F5 rendimientos
+y reparto → F6 cobranza y portal del cliente → F7 endurecimiento y ensayo de
+separación.
+
+---
+
+## 1. Alcance
+
+### Incluido (v1, fases F0–F5)
+
+- Organizaciones (el "banco"/prestamista) con miembros y roles.
+- Clientes: ficha, documentos de identidad, referencias, estado.
+- Productos de crédito configurables.
+- Simulador de préstamo con tabla de pagos y TEA.
+- Préstamos: borrador → aprobación → desembolso → activo → pagado / castigado.
+- Pagos: cuota normal, adelanto, abono a capital (reduce plazo o cuota),
+  liquidación total, reversa autorizada.
+- Mora: días de atraso, interés moratorio, cargo fijo opcional.
+- Socios: aportes, retiros, saldo de capital, participación.
+- Caja: saldo disponible derivado del libro; no se puede prestar o retirar más de
+  lo que hay.
+- Gastos operativos (para que la utilidad sea real, no solo intereses).
+- Rendimiento de cartera, estado de resultados, balance, antigüedad de mora.
+- Reparto de utilidades por capital-días, con reserva configurable, pagado o
+  reinvertido por socio.
+- Bitácora de auditoría y cierre de períodos.
+
+### Después (F6–F7)
+
+- Recordatorios de cobro por WhatsApp (plantillas aprobadas por Meta).
+- Portal del cliente (ver su saldo, próxima cuota, recibos) y del socio.
+- Reestructuración de préstamos, castigo de cartera con estimación de incobrables.
+- Exportación XLSX y PDF.
+
+### Fuera de alcance (requiere decisión legal antes)
+
+- **Captación de ahorro o depósitos de terceros.** En casi toda Latinoamérica es
+  actividad regulada. El modelo deja espacio (cuentas de pasivo en el libro),
+  pero no se construye sin autorización (ver sección 14).
+- Multimoneda dentro de una misma organización (cada organización tiene una sola
+  moneda).
+- Integración bancaria automática (conciliación por archivo queda para después).
+
+---
+
+## 2. Principios no negociables (para quien implementa)
+
+1. **Nada de dinero en `float`.** En SQL, montos `numeric(14,2)` y tasas
+   `numeric(12,8)`. En TypeScript, los montos viajan como `string` y solo se
+   convierten a `Number` para formatear en pantalla. Ninguna suma, resta ni
+   porcentaje de dinero en el cliente.
+2. **El cliente no escribe tablas.** Todas las escrituras son RPC en
+   `lending_api`. Las tablas de `lending` no se exponen por PostgREST.
+3. **Append-only.** `journal_entries`, `journal_lines`, `payments`,
+   `payment_allocations`, `capital_movements`, `audit_log`: un trigger rechaza
+   `UPDATE` y `DELETE`. Corregir = asiento de reversa.
+4. **Cada RPC que mueve dinero:**
+   - recibe `p_idempotency_key uuid`;
+   - valida rol y estado de la organización;
+   - bloquea las filas que toca (`select … for update`) y, si toca caja, toma
+     `pg_advisory_xact_lock` por organización;
+   - rechaza fechas valor dentro de un período cerrado;
+   - escribe el asiento contable y verifica que balancee;
+   - escribe en la bitácora;
+   - todo en una sola transacción.
+5. **Vista previa antes de confirmar.** Toda operación de dinero tiene su RPC
+   `preview_*` sin efectos, que la pantalla muestra antes del botón "Confirmar".
+   La RPC de escritura recalcula; nunca confía en números que mande el cliente.
+6. **Redondeo explícito.** `round(x, 2)` mitad hacia arriba, por componente y por
+   cuota. La última cuota absorbe el residuo. Los repartos entre socios usan el
+   método del mayor residuo para que la suma cuadre al centavo.
+7. **Sin dependencias hacia Kipo.** Ni en SQL (ninguna referencia a `public.*`),
+   ni en TypeScript (frontera de imports), ni en `api/` (nada de
+   `api/whatsapp.js` o `_lib/expenseParser`).
+
+---
+
+## 3. Separabilidad: cómo se mantiene y cómo se ejecuta
+
+### 3.1 Base de datos
+
+| Esquema | Contiene | Expuesto por la API |
+|---|---|---|
+| `lending` | Tablas, secuencias, triggers, funciones internas | **No** |
+| `lending_api` | Vistas (`security_invoker = true`) y RPC | Sí (se agrega a "Exposed schemas" en Supabase) |
+
+- Única dependencia externa: `auth.users(id)` y la extensión `pgcrypto`.
+- Ninguna tabla de `lending` referencia `public.families`, `public.users`, etc.
+- Las migraciones siguen la numeración del repo pero con nombre
+  `NNNN_lending_<tema>.sql` y solo tocan `lending`/`lending_api`/`storage`
+  (bucket propio).
+- Snapshot propio: `database/lending_schema.sql` (no se mezcla con
+  `database/schema.sql`). El skill `/migrate` se actualiza en F0 para saber que
+  una migración `*_lending_*` sincroniza ese archivo.
+- Bucket de Storage propio: `lending-kyc` (privado).
+
+### 3.2 Identidad
+
+Kipo y Créditos comparten `auth.users`: una persona usa la misma cuenta en ambas.
+La membresía es independiente: `lending.members` no sabe nada de las familias de
+Kipo. Alguien puede usar Créditos sin tener ningún espacio familiar.
+
+### 3.3 Frontend
+
+```
+mobile/
+  app/
+    creditos/            ← rutas de Expo Router: archivos de 1 línea que
+      _layout.tsx           re-exportan pantallas de src/lending/screens
+      index.tsx
+      clientes/...
+  src/
+    platform/            ← compartido, sin lógica de negocio
+      supabase.ts           cliente de Supabase (movido desde src/lib)
+      session.tsx           sesión de auth sin conocer familias
+    ui/                  ← sistema de diseño compartido
+      (ui.tsx, SelectField, theme, confirm, iconos genéricos)
+    lending/             ← TODO el módulo
+      api/                  wrappers tipados de las RPC
+      screens/
+      components/
+      format/               formato de dinero/fechas a partir de strings
+      types.ts
+```
+
+- `src/lending/**` solo importa de `src/platform/**`, `src/ui/**`, sí mismo y
+  paquetes npm.
+- `src/platform` y `src/ui` no importan nada de `src/domain` ni de `src/lending`.
+- Script `mobile/scripts/check-boundaries.mjs` (sin dependencias) recorre los
+  imports y falla si hay un cruce. Se ejecuta en `npm run check` junto con
+  `tsc --noEmit`.
+- Los archivos viejos (`src/lib/supabase.ts`, `src/components/ui.tsx`, etc.)
+  quedan como re-exportes de la nueva ubicación para no romper Kipo.
+
+**Cambio de enrutamiento necesario (F0).** Hoy `app/_layout.tsx` exige un espacio
+familiar para mostrar cualquier pantalla (`WorkspaceGateScreen`). Se mueve esa
+puerta al grupo de rutas de Kipo para que `/creditos` solo exija sesión.
+
+**Entrada al módulo.** En "Más" aparece "Kipo Créditos" solo si la persona es
+miembro de alguna organización de créditos (o como "Crear mi organización" si se
+habilita la creación libre). Dentro del módulo hay selector de organización si
+pertenece a varias.
+
+### 3.4 Servidor (Vercel)
+
+- Código de servidor del módulo en `api/lending/*` y utilidades en
+  `api/_lib/lending/*`. Nada importa de `api/whatsapp.js` ni de
+  `api/_lib/expenseParser.js`.
+- Notificaciones salen de una tabla `lending.outbox` procesada por
+  `api/lending/outbox-cron.js` (Vercel Cron). El canal de WhatsApp de Créditos
+  usa su propio número/plantillas o, si se comparte el de Kipo, solo se comparten
+  las variables de entorno, no el código.
+
+### 3.5 Runbook de separación (se ensaya en F7)
+
+1. Crear un proyecto nuevo de Supabase.
+2. Aplicar `database/lending_schema.sql`.
+3. Copiar los usuarios que son miembros o clientes con portal: filas de
+   `auth.users` y `auth.identities` (conservan el hash de contraseña).
+4. `pg_dump --data-only -n lending` del proyecto viejo → restaurar.
+5. Copiar el bucket `lending-kyc`.
+6. Crear la app nueva con `src/lending` + `src/platform` + `src/ui` y sus rutas.
+7. Publicar en su propio dominio (p. ej. `creditos.kipoapp.com`).
+8. Verificar totales: suma de cartera, caja y capital por socio idénticos en ambos.
+9. Recién entonces borrar `lending` y `lending_api` del proyecto de Kipo.
+
+---
+
+## 4. Modelo de datos
+
+Convenciones: todas las tablas llevan `org_id uuid not null` (aunque la relación
+padre ya lo implique, para que RLS e índices sean directos), `id uuid default
+gen_random_uuid()`, `created_at timestamptz default now()`, `created_by uuid`
+(auth uid). Índice `(org_id, …)` en todo lo que se filtre.
+
+### 4.1 Organización y acceso
+
+**`lending.organizations`**
+`id, name, legal_name, tax_id, country (char 2), currency (char 3), timezone,
+status ('active'|'suspended'), settings jsonb, closed_through date null`
+
+`settings` (validado por RPC, con valores por defecto):
+
+| Clave | Default | Uso |
+|---|---|---|
+| `max_annual_effective_rate` | null | Tope legal de TEA; bloquea productos/préstamos por encima |
+| `require_mfa` | true | Exige `aal2` para escribir |
+| `dual_control` | false | Activa doble autorización (requiere ≥2 admins) |
+| `dual_control_threshold` | 1000.00 | Monto desde el cual un desembolso requiere segundo aprobador |
+| `grace_days` | 3 | Días de gracia antes de cobrar mora |
+| `legal_reserve_pct` | 0 | % de utilidad a reserva antes de repartir |
+| `flat_prepayment_policy` | 'prorated' | Interés al liquidar un préstamo flat |
+| `receipt_footer` | '' | Texto legal del recibo |
+
+**`lending.members`** `org_id, auth_user_id → auth.users, role, status,
+display_name` — único `(org_id, auth_user_id)`.
+
+Roles: `owner`, `admin`, `officer` (asesor de crédito), `cashier` (cajero),
+`auditor` (solo lectura). En F6: `shareholder` y `borrower` (portal).
+
+**`lending.invitations`** `org_id, code, role, email null, expires_at, used_by,
+used_at` — mismo patrón que el código de invitación de Kipo.
+
+**`lending.counters`** `org_id, kind ('client'|'loan'|'receipt'|'entry'), next
+bigint` — números correlativos sin huecos (CL-000123, PR-000045, RC-000987).
+Se incrementan con `update … returning` dentro de la transacción.
+
+**`lending.idempotency`** `org_id, key uuid, rpc text, result jsonb, created_at`
+— PK `(org_id, key)`. Si la llave ya existe y la RPC coincide, se devuelve
+`result` sin repetir la operación.
+
+**`lending.approvals`** `org_id, action ('disburse'|'reverse_payment'|
+'capital_withdrawal'|'write_off'|'post_distribution'), target_id, payload jsonb,
+status ('pending'|'approved'|'rejected'), requested_by, decided_by, decided_at,
+reason` — chequeo: `decided_by <> requested_by`.
+
+### 4.2 Clientes
+
+**`lending.clients`**
+`code, full_name, phone, email, address, city, birth_date, occupation,
+employer, monthly_income numeric(14,2), status ('active'|'blocked'|'archived'),
+notes, risk_level ('low'|'medium'|'high') null`
+
+**`lending.client_identities`** (tabla aparte para restringir quién la lee)
+`client_id (PK), doc_type ('DUI'|'NIT'|'PASAPORTE'|'OTRO'), doc_number,
+doc_number_hash (sha256 normalizado, para búsqueda y unicidad)` — único
+`(org_id, doc_type, doc_number_hash)`.
+
+**`lending.client_references`** `client_id, name, phone, relationship`
+
+**`lending.client_documents`** `client_id, kind ('id_front'|'id_back'|
+'proof_income'|'contract'|'other'), storage_path, mime, size_bytes` — los
+archivos en `lending-kyc/{org_id}/{client_id}/…`.
+
+### 4.3 Productos y préstamos
+
+**`lending.loan_products`**
+`name, method ('french'|'german'|'flat'), frequency ('weekly'|'biweekly'|
+'semimonthly'|'monthly'), annual_rate numeric(12,8)` (tasa nominal anual),
+`min_amount, max_amount, min_term, max_term, origination_fee_pct numeric(7,4),
+origination_fee_mode ('deducted'|'financed'|'upfront'), late_interest_annual
+numeric(12,8), late_fixed_fee numeric(14,2), grace_days int null` (null = usa
+el de la organización), `active bool`
+
+**`lending.loans`**
+```
+code text, client_id, product_id,
+principal numeric(14,2) check (principal > 0),
+method, frequency, annual_rate, term_count int check (term_count > 0),
+first_due_date date,
+origination_fee numeric(14,2) default 0,
+effective_annual_rate numeric(12,8),     -- TEA calculada al crear
+status text check (status in ('draft','pending_approval','approved','active',
+                              'paid_off','written_off','cancelled')),
+purpose text, collateral text, co_signer jsonb,
+submitted_by, approved_by, approved_at, disbursed_by, disbursed_on date,
+closed_on date
+```
+Los términos financieros se copian del producto al crear el préstamo (cambiar el
+producto después no afecta préstamos existentes).
+
+**`lending.loan_schedules`** `loan_id, version int, reason ('original'|
+'prepayment_reduce_term'|'prepayment_reduce_installment'|'restructure'),
+starts_after_installment int, created_by` — único `(loan_id, version)`.
+
+**`lending.loan_installments`**
+```
+schedule_id, loan_id, number int, due_date date,
+principal_due numeric(14,2), interest_due numeric(14,2), fee_due numeric(14,2),
+superseded bool default false   -- true cuando una versión nueva la reemplaza
+```
+Lo pagado **no** se guarda aquí: se calcula de `payment_allocations`. La única
+columna mutable es `superseded`, y solo la cambia la RPC de reprogramación.
+
+### 4.4 Pagos
+
+**`lending.payments`**
+```
+code (RC-000987), loan_id, client_id,
+amount numeric(14,2) check (amount > 0),
+value_date date,                      -- fecha en que se recibió el dinero
+method ('cash'|'transfer'|'deposit'|'other'), reference text,
+kind ('installment'|'prepayment'|'payoff'),
+prepayment_mode ('reduce_term'|'reduce_installment') null,
+reverses_payment_id uuid null references lending.payments(id),
+journal_entry_id, recorded_by
+```
+Una reversa es otra fila con `amount` igual, `reverses_payment_id` apuntando al
+original y sus asignaciones con signo negativo. Una vista expone `is_reversed`.
+
+**`lending.payment_allocations`**
+`payment_id, installment_id null, component ('penalty'|'late_fee'|'fee'|
+'interest'|'principal'), amount numeric(14,2)` — `amount` puede ser negativo
+solo si el pago es una reversa. Invariante: la suma de asignaciones = monto del
+pago (con signo).
+
+### 4.5 Socios, caja y gastos
+
+**`lending.shareholders`** `code, full_name, doc_type, doc_number_hash,
+phone, email, joined_on, status, auth_user_id null` (para portal en F6).
+
+**`lending.capital_movements`**
+`shareholder_id, kind ('contribution'|'withdrawal'|'dividend_reinvested'),
+amount numeric(14,2) check (amount > 0), value_date, method, reference,
+journal_entry_id, reverses_id null`
+
+**`lending.expenses`** `account_id, amount, value_date, description,
+supplier, journal_entry_id, reverses_id null`
+
+### 4.6 Libro contable
+
+**`lending.accounts`** `code, name, type ('asset'|'liability'|'equity'|
+'income'|'expense'), system bool` — se siembran al crear la organización.
+
+**`lending.journal_entries`**
+`number bigint, entry_date date, description, source_type ('disbursement'|
+'payment'|'payment_reversal'|'capital'|'expense'|'distribution'|'write_off'|
+'year_close'|'adjustment'), source_id uuid, reverses_entry_id null`
+
+**`lending.journal_lines`**
+```
+entry_id, account_id,
+debit numeric(14,2) default 0, credit numeric(14,2) default 0,
+loan_id null, shareholder_id null, client_id null,
+check (debit >= 0 and credit >= 0 and (debit = 0) <> (credit = 0))
+```
+Un **constraint trigger diferido** (`deferrable initially deferred`) verifica al
+final de la transacción que cada asiento tenga suma de debe = suma de haber y al
+menos dos líneas.
+
+### 4.7 Reparto de utilidades y períodos
+
+**`lending.distributions`**
+`period_start, period_end, gross_income, expenses, net_profit, reserve_pct,
+reserve_amount, distributable, method ('capital_days'), status ('draft'|
+'approved'|'posted'), approved_by, posted_by, journal_entry_id`
+
+**`lending.distribution_lines`**
+`distribution_id, shareholder_id, capital_days numeric(20,2), share numeric(12,10),
+amount numeric(14,2), payout_mode ('pay'|'reinvest'), paid_entry_id null`
+
+`organizations.closed_through` marca el último día cerrado: ninguna RPC acepta
+`value_date <= closed_through`.
+
+### 4.8 Bitácora y notificaciones
+
+**`lending.audit_log`** `id bigserial, org_id, actor uuid, action text,
+entity text, entity_id uuid, before jsonb, after jsonb, at timestamptz,
+ip inet null` — escrita por triggers en todas las tablas de `lending` (excepto
+ella misma) y por las RPC (acción semántica: "registró pago RC-000987").
+Sin `UPDATE`/`DELETE` para nadie.
+
+**`lending.outbox`** `org_id, client_id, channel ('whatsapp'|'email'),
+template, payload jsonb, send_after, status ('pending'|'sent'|'failed'),
+attempts, last_error` — la producen las RPC o un job diario; la consume el cron.
+
+---
+
+## 5. Contabilidad
+
+### 5.1 Plan de cuentas sembrado
+
+| Código | Cuenta | Tipo |
+|---|---|---|
+| 1100 | Caja y bancos | Activo |
+| 1200 | Cartera de préstamos (capital) | Activo |
+| 1290 | Estimación para incobrables (contra-activo) | Activo |
+| 2100 | Utilidades por pagar a socios | Pasivo |
+| 3100 | Capital social (aportes de socios) | Patrimonio |
+| 3200 | Reserva legal | Patrimonio |
+| 3300 | Utilidades acumuladas | Patrimonio |
+| 4100 | Ingreso por intereses | Ingreso |
+| 4200 | Ingreso por comisiones | Ingreso |
+| 4300 | Ingreso por mora | Ingreso |
+| 5100 | Gastos operativos | Gasto |
+| 5200 | Gasto por incobrables | Gasto |
+
+Las cuentas de gasto se pueden ampliar (5110 papelería, 5120 transporte…) con
+`system = false`.
+
+**Base de reconocimiento (v1): efectivo.** El interés se reconoce como ingreso
+cuando se cobra. Es lo habitual en prestamistas pequeños y evita asientos de
+devengo diarios. El devengo (cuenta 1210 intereses por cobrar) queda para cuando
+sea cooperativa supervisada.
+
+### 5.2 Asientos por operación
+
+| Operación | Debe | Haber |
+|---|---|---|
+| Aporte de socio | 1100 Caja | 3100 Capital (línea con `shareholder_id`) |
+| Retiro de socio | 3100 Capital (`shareholder_id`) | 1100 Caja |
+| Desembolso (comisión descontada) | 1200 Cartera por el principal | 1100 Caja por lo entregado; 4200 Comisiones por la comisión |
+| Pago | 1100 Caja | 1200 Cartera (capital); 4100 Intereses; 4300 Mora; 4200 Comisiones |
+| Reversa de pago | Espejo exacto del asiento original | — |
+| Gasto | 5100 Gastos | 1100 Caja |
+| Castigo | 5200 Incobrables (o 1290) | 1200 Cartera (`loan_id`) |
+| Cierre anual | 4xxx (saldo de cada ingreso) | 5xxx (saldo de cada gasto); diferencia a 3300 |
+| Reparto aprobado | 3300 Utilidades | 3200 Reserva; 2100 Por pagar (por socio) |
+| Pago del reparto | 2100 Por pagar | 1100 Caja |
+| Reinversión | 2100 Por pagar | 3100 Capital (`shareholder_id`) |
+
+### 5.3 Invariantes que se prueban
+
+- Cada asiento balancea.
+- Saldo de 1100 Caja ≥ 0 en todo momento (lo garantizan las RPC).
+- Saldo de 1200 por `loan_id` = principal − suma de asignaciones de capital.
+- Saldo de 3100 por `shareholder_id` ≥ 0.
+- Activo = Pasivo + Patrimonio + (Ingresos − Gastos del período abierto).
+
+---
+
+## 6. Cálculos financieros
+
+Todo en funciones SQL `immutable`/`stable` dentro de `lending`, expuestas en
+`lending_api` donde haga falta. Una sola implementación; la app nunca recalcula.
+
+### 6.1 Tasa por período
+
+| Frecuencia | Períodos/año | Tasa del período |
+|---|---|---|
+| Semanal | 52 | `annual_rate / 52` |
+| Quincenal (cada 14 días) | 26 | `annual_rate / 26` |
+| Bimensual (días 15 y último del mes) | 24 | `annual_rate / 24` |
+| Mensual | 12 | `annual_rate / 12` |
+
+La interfaz deja ingresar la tasa como **mensual** (cómo se habla en la calle:
+"al 3%") o **anual**; se guarda siempre la anual nominal y se muestran las dos,
+más la TEA.
+
+### 6.2 Fechas de vencimiento
+
+- Mensual: mismo día del mes; si no existe (31 en febrero) se ajusta al último
+  día del mes.
+- Semanal / quincenal: +7 / +14 días.
+- Bimensual: días 15 y último de cada mes.
+- v1 no mueve vencimientos por fines de semana o feriados (decisión pendiente,
+  sección 15).
+
+### 6.3 Métodos de amortización
+
+**Francés (cuota fija).** `cuota = P · i / (1 − (1 + i)^−n)`. Cada cuota: interés
+= saldo × i; capital = cuota − interés. La última cuota liquida el saldo exacto.
+
+Ejemplo verificado — $1,000, 36% anual nominal (3% mensual), 6 cuotas mensuales:
+
+| # | Cuota | Interés | Capital | Saldo |
+|---|---|---|---|---|
+| 1 | 184.60 | 30.00 | 154.60 | 845.40 |
+| 2 | 184.60 | 25.36 | 159.24 | 686.16 |
+| 3 | 184.60 | 20.58 | 164.02 | 522.14 |
+| 4 | 184.60 | 15.66 | 168.94 | 353.20 |
+| 5 | 184.60 | 10.60 | 174.00 | 179.20 |
+| 6 | 184.58 | 5.38 | 179.20 | 0.00 |
+
+Interés total 107.58. TEA = 1.03¹² − 1 = **42.58%**.
+
+**Alemán (capital fijo).** Capital = P / n por cuota; interés sobre saldo; cuotas
+decrecientes. Mismo préstamo: 196.67, 191.67, 186.67, 181.67, 176.67, 171.65;
+interés total 105.00.
+
+**Flat (interés sobre el monto original).** Interés total = P × i × n, repartido
+en partes iguales. Mismo préstamo: interés 180.00, cuota 196.67 (la última 196.65
+para cerrar en 1,180.00). **TEA real ≈ 78.46%**, casi el doble de lo que parece
+"3% mensual". Por eso la TEA se muestra siempre, en grande, en el simulador, en
+el contrato y en la ficha del préstamo.
+
+### 6.4 TEA
+
+Función `lending.effective_annual_rate(flujos)`: resuelve la TIR por período con
+Newton-Raphson (con bisección de respaldo) sobre el flujo real del cliente
+(recibe principal − comisión descontada; paga las cuotas), y anualiza:
+`TEA = (1 + tir)^periodos_por_año − 1`. Incluye comisiones. Si la organización
+tiene `max_annual_effective_rate`, la creación del préstamo se rechaza por encima
+del tope.
+
+### 6.5 Estado del préstamo a una fecha
+
+`lending.loan_position(loan_id, as_of date)` devuelve:
+
+- `principal_outstanding`, `interest_due_unpaid`, `fees_due_unpaid`.
+- Cuotas vencidas, `days_past_due` (desde la cuota impaga más antigua).
+- `penalty_due`: por cada cuota vencida, si los días de atraso superan la gracia,
+  `capital vencido × late_interest_annual / 365 × días de atraso` más
+  `late_fixed_fee` una vez por cuota atrasada.
+- `accrued_interest_current_period`: interés del período en curso prorrateado
+  por días reales (para liquidación y abonos).
+- `payoff_amount`: lo necesario para cancelar todo hoy.
+- `next_installment` (número, fecha, monto).
+
+Es la misma función que usan la pantalla, el recibo, la cobranza y los reportes.
+
+### 6.6 Aplicación de un pago (cascada)
+
+Para pagos `installment`, de la cuota impaga más antigua hacia la más nueva, y
+dentro de cada cuota en este orden:
+
+1. Mora (interés moratorio)
+2. Cargo fijo por atraso
+3. Comisiones
+4. Interés
+5. Capital
+
+Si sobra después de cubrir todo lo vencido, el excedente se aplica a la(s)
+siguiente(s) cuota(s) en el mismo orden (adelanto). La vista previa muestra
+exactamente cómo se repartirá cada centavo.
+
+### 6.7 Abono a capital
+
+1. Primero se cubre todo lo vencido (cascada normal). Un abono no puede saltarse
+   la mora.
+2. Se cobra el interés del período en curso prorrateado a la fecha del abono.
+3. El resto reduce capital.
+4. Se crea una nueva versión del calendario desde la siguiente cuota:
+   - **Reducir plazo**: misma cuota, menos cuotas.
+   - **Reducir cuota**: mismas fechas, cuota menor.
+5. Las cuotas futuras de la versión anterior quedan `superseded`.
+
+Para préstamos **flat**, el interés del calendario es contractual: la política
+`flat_prepayment_policy` decide si al adelantar se cobra todo el interés
+restante (`full`) o solo el devengado (`prorated`, default, más justo y el más
+defendible ante protección al consumidor).
+
+### 6.8 Liquidación total
+
+`payoff` = `payoff_amount` de `loan_position` a la fecha valor. Si el monto no
+coincide exactamente, la RPC lo rechaza (la pantalla siempre trae el número de la
+vista previa). Al liquidar, el préstamo pasa a `paid_off` con `closed_on`.
+
+### 6.9 Rendimientos
+
+- **Rendimiento de cartera** del período = (intereses + comisiones + mora
+  cobrados) / saldo promedio diario de cartera. Se muestra anualizado.
+- **Rentabilidad del capital (ROE)** = utilidad neta / capital promedio diario.
+- **Rendimiento por socio** = utilidad asignada / capital promedio del socio.
+
+### 6.10 Reparto entre socios por capital-días
+
+Cada socio pesa según **cuánto capital tuvo y por cuántos días** durante el
+período, así quien aportó en julio no cobra como quien aportó en enero.
+
+`capital_días(socio) = Σ saldo_de_capital_del_día` para cada día del período
+(calculado por tramos entre movimientos, no día por día).
+
+Ejemplo — utilidad neta del año $1,800, sin reserva:
+
+| Socio | Aporte | Desde | Días | Capital-días | Participación | Monto |
+|---|---|---|---|---|---|---|
+| A | 10,000 | 1-ene | 365 | 3,650,000 | 79.87% | 1,437.64 |
+| B | 5,000 | 1-jul | 184 | 920,000 | 20.13% | 362.36 |
+| | | | | 4,570,000 | 100% | 1,800.00 |
+
+Flujo: `propose_distribution` (borrador con líneas) → revisar → `approve` (otro
+admin si `dual_control`) → `post` (asientos 3300 → 3200/2100) → por socio
+`pagar` (2100 → caja) o `reinvertir` (2100 → 3100 capital).
+
+---
+
+## 7. Seguridad
+
+### 7.1 Matriz de permisos
+
+| Acción | owner | admin | officer | cashier | auditor |
+|---|:-:|:-:|:-:|:-:|:-:|
+| Ver clientes, préstamos, pagos, reportes | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Ver documento de identidad completo | ✓ | ✓ | ✓ | — (enmascarado) | — |
+| Crear/editar clientes | ✓ | ✓ | ✓ | — | — |
+| Simular y crear préstamo (borrador) | ✓ | ✓ | ✓ | — | — |
+| Aprobar préstamo | ✓ | ✓ | — | — | — |
+| Desembolsar | ✓ | ✓ | — | — | — |
+| Registrar pago / abono / liquidación | ✓ | ✓ | ✓ | ✓ | — |
+| Solicitar reversa de pago | ✓ | ✓ | ✓ | ✓ | — |
+| Aprobar reversa | ✓ | ✓ | — | — | — |
+| Aportes y retiros de socios | ✓ | ✓ | — | — | — |
+| Gastos | ✓ | ✓ | — | — | — |
+| Productos y configuración | ✓ | ✓ | — | — | — |
+| Miembros y roles | ✓ | ✓ (no owners) | — | — | — |
+| Reparto de utilidades, cierre de período | ✓ | — | — | — | — |
+| Bitácora | ✓ | ✓ | — | — | ✓ |
+
+### 7.2 Capas
+
+1. **API reducida.** Solo `lending_api` está expuesto. Las tablas no son
+   alcanzables por REST aunque haya un error de RLS.
+2. **RLS** en cada tabla de `lending` (defensa en profundidad para las vistas
+   `security_invoker`): lectura si `org_id in (select lending.my_org_ids())`;
+   `client_identities` solo para roles con permiso de identidad. Las RPC son
+   `security definer` con `search_path = ''` y nombres totalmente calificados.
+3. **Helpers** en `lending`: `my_org_ids()`, `has_role(org, roles[])`,
+   `assert_role(org, roles[])` (lanza excepción), `assert_aal2(org)`.
+4. **MFA.** Supabase Auth con TOTP. Si `require_mfa`, toda RPC de escritura exige
+   `auth.jwt() ->> 'aal' = 'aal2'`. La app guía el enrolamiento la primera vez.
+5. **Doble control** (`dual_control = true`): desembolsos ≥ umbral, reversas,
+   retiros de capital, castigos y reparto pasan por `approvals` y requieren otra
+   persona. Con un solo admin, la opción queda deshabilitada y la bitácora lo
+   deja registrado.
+6. **Idempotencia** en toda RPC de escritura (sección 4.1).
+7. **Concurrencia.** `for update` sobre el préstamo al pagar; advisory lock por
+   organización al tocar caja (desembolso, retiro, gasto, reparto pagado).
+8. **Inmutabilidad** por triggers (principio 3 de la sección 2) y bitácora completa.
+9. **Períodos cerrados.** Nada con fecha valor ≤ `closed_through`.
+10. **Datos personales.** Documento de identidad en tabla aparte, hash para
+    búsqueda, enmascarado para cajeros. Archivos KYC en bucket privado con URLs
+    firmadas de corta vida; política de Storage por `org_id` en la ruta.
+    Límite de tamaño y tipos MIME en el bucket.
+11. **Validación de entradas** en SQL: montos > 0 con 2 decimales, fechas dentro
+    de ±1 año de hoy, plazos y montos dentro de los límites del producto, tasas
+    dentro del tope.
+12. **Errores claros.** Las RPC lanzan excepciones con código propio
+    (`LND001 saldo de caja insuficiente`, etc.) que la app traduce a mensajes
+    humanos. Lista en `src/lending/api/errors.ts`.
+
+---
+
+## 8. API (`lending_api`)
+
+Firmas orientativas. Toda RPC de escritura recibe `p_org_id uuid` y
+`p_idempotency_key uuid` y devuelve `jsonb` con el resultado.
+
+### Organización
+- `create_organization(name, legal_name, country, currency, timezone)` → org; el
+  creador queda como owner; siembra cuentas y contadores.
+- `update_organization_settings(org, settings jsonb)`
+- `create_invitation(org, role, email?)`, `accept_invitation(code)`
+- `set_member_role(org, member_id, role)`, `set_member_status(org, member_id, status)`
+
+### Clientes
+- `upsert_client(org, client jsonb, identity jsonb, references jsonb, key)`
+- `set_client_status(org, client_id, status, reason)`
+- `register_client_document(org, client_id, kind, storage_path, mime, size)`
+
+### Productos y préstamos
+- `upsert_loan_product(org, product jsonb)`
+- `preview_schedule(org, method, frequency, principal, annual_rate, term_count,
+  first_due_date, origination_fee_pct, fee_mode)` → cuotas, totales, TEA
+- `create_loan(org, client_id, product_id, terms jsonb, key)` → borrador
+- `submit_loan`, `approve_loan`, `reject_loan`, `cancel_loan`
+- `disburse_loan(org, loan_id, disbursed_on, method, reference, key)`
+- `loan_position(org, loan_id, as_of)`
+
+### Pagos
+- `preview_payment(org, loan_id, amount, value_date, kind, prepayment_mode?)` →
+  asignación por cuota/componente, saldo resultante, calendario nuevo si aplica
+- `record_payment(org, loan_id, amount, value_date, method, reference, kind,
+  prepayment_mode?, key)` → pago, número de recibo, posición nueva
+- `request_payment_reversal(org, payment_id, reason, key)`
+- `decide_approval(org, approval_id, approve bool, reason)`
+
+### Socios, caja y gastos
+- `upsert_shareholder(org, shareholder jsonb)`
+- `record_capital_movement(org, shareholder_id, kind, amount, value_date, method,
+  reference, key)`
+- `record_expense(org, account_id, amount, value_date, description, supplier, key)`
+- `cash_position(org, as_of)`
+
+### Rendimientos y cierre
+- `portfolio_yield(org, from, to)`, `shareholder_returns(org, from, to)`
+- `propose_distribution(org, period_start, period_end)`
+- `set_distribution_payout(org, line_id, payout_mode)`
+- `approve_distribution`, `post_distribution`, `pay_distribution_line(…, key)`
+- `close_period(org, through_date)`
+
+### Vistas de lectura
+`v_clients`, `v_client_detail`, `v_loans` (con saldo, días de atraso, próxima
+cuota), `v_installments`, `v_payments` (con `is_reversed`), `v_shareholders`
+(con saldo de capital y participación actual), `v_collections_due` (cuotas por
+vencer/vencidas), `v_aging` (0, 1–30, 31–60, 61–90, 90+), `v_audit_log`.
+Reportes como funciones: `income_statement(org, from, to)`,
+`balance_sheet(org, as_of)`, `cash_flow(org, from, to)`.
+
+---
+
+## 9. Experiencia de usuario
+
+### 9.1 Principios de claridad
+
+- **Ver antes de confirmar.** Toda operación de dinero muestra la vista previa
+  ("Así se aplicará tu pago de $250: mora $3.20, interés $25.36, capital
+  $221.44. Saldo nuevo: $624.72") y luego "Confirmar".
+- **Lenguaje simple, sin jerga contable.** "Lo que debe", "Próximo pago", "Atraso",
+  "Abonar a capital". Glosario tocando el ícono ⓘ.
+- **Estados con color y texto**, nunca solo color: Al día (verde), Por vencer en
+  ≤3 días (ámbar), En atraso N días (rojo), Pagado (gris).
+- **Nada se borra.** El dinero registrado solo se revierte, con motivo; la
+  pantalla muestra el pago original tachado y la reversa.
+- **Recibo inmediato** compartible (WhatsApp, imagen/PDF, imprimir).
+- **Números grandes y alineados a la derecha**, siempre con moneda.
+- **Funciona en celular y en escritorio**: en pantallas anchas las listas se
+  vuelven tablas.
+
+### 9.2 Navegación del módulo
+
+Barra inferior propia de Créditos: **Inicio · Clientes · Préstamos · Cobros ·
+Más**. En "Más": Socios, Caja y gastos, Rendimientos, Reportes, Configuración,
+Bitácora, Volver a Kipo.
+
+### 9.3 Pantallas
+
+1. **Inicio**: caja disponible, cartera activa, % en atraso (PAR30), cobros de
+   hoy y de la semana, rendimiento del año, accesos rápidos (Nuevo préstamo,
+   Registrar pago).
+2. **Clientes**: búsqueda por nombre, código o documento; ficha con datos,
+   documentos, préstamos (activos e históricos), historial de pagos y
+   calificación interna.
+3. **Simulador / Nuevo préstamo**: cliente → producto → monto, plazo, tasa,
+   primera fecha → tabla en vivo, cuota, total a pagar, TEA → guardar borrador o
+   enviar a aprobación.
+4. **Ficha del préstamo**: estado, saldo, próxima cuota, atraso, monto para
+   liquidar hoy; pestañas Calendario (cuotas con estado), Pagos, Documentos,
+   Bitácora; acciones Registrar pago, Abonar a capital, Liquidar, Imprimir estado
+   de cuenta.
+5. **Registrar pago** (3 pasos): monto y fecha → vista previa de aplicación →
+   recibo.
+6. **Cobros**: lista de cuotas vencidas y por vencer, filtro por fecha y asesor,
+   botón "Recordar por WhatsApp" (F6) y "Registrar pago".
+7. **Socios**: lista con capital, participación y rendimiento del año; ficha con
+   movimientos; registrar aporte o retiro.
+8. **Caja y gastos**: saldo, entradas y salidas del período, registrar gasto.
+9. **Rendimientos y reparto**: año, ingresos, gastos, utilidad, reserva, tabla de
+   reparto propuesta, pagar o reinvertir por socio.
+10. **Reportes**: cartera, antigüedad de mora, estado de resultados, balance,
+    flujo de caja; exportar CSV.
+11. **Configuración**: organización, productos, miembros y roles, tope de tasa,
+    doble control, MFA, cierre de período.
+12. **Bitácora**: quién hizo qué y cuándo, filtrable.
+
+### 9.4 Documentos para el cliente final
+
+- **Plan de pagos / contrato resumido**: monto, tasa nominal, TEA, comisiones,
+  calendario, total a pagar, reglas de mora. Se genera desde el simulador.
+- **Recibo**: número correlativo, fecha, cliente, préstamo, monto, cómo se
+  aplicó, saldo nuevo, próxima cuota.
+- **Estado de cuenta**: a una fecha, con todos los pagos y el saldo.
+
+---
+
+## 10. Cobranza y notificaciones (F6)
+
+- Job diario (Vercel Cron) que llena `outbox` con: recordatorio 2 días antes del
+  vencimiento, aviso el día del vencimiento, aviso de atraso a los 1, 7 y 15 días.
+- Envío por WhatsApp Cloud API con **plantillas aprobadas por Meta** (los
+  mensajes iniciados por el negocio no pueden ser texto libre).
+- El cliente debe haber dado consentimiento (campo `whatsapp_opt_in` en la
+  ficha); se registra fecha.
+- Reintentos con backoff; fallos visibles en la pantalla de Cobros.
+
+---
+
+## 11. Reportes
+
+| Reporte | Contenido |
+|---|---|
+| Cartera | Préstamos activos, saldo, tasa, TEA, atraso |
+| Antigüedad de mora | Saldo por tramo 0 / 1–30 / 31–60 / 61–90 / 90+ y PAR30 |
+| Cobros del período | Pagos por día, método y cajero |
+| Estado de resultados | Ingresos (intereses, comisiones, mora) − gastos = utilidad |
+| Balance | Caja, cartera, estimación, capital, reservas, utilidades |
+| Flujo de caja | Entradas y salidas por tipo |
+| Capital por socio | Aportes, retiros, saldo, participación, rendimiento |
+
+Todos a partir del libro y las vistas; exportables a CSV desde F5, XLSX/PDF en F7.
+
+---
+
+## 12. Calidad y pruebas
+
+### 12.1 Pruebas de base de datos (pgTAP)
+
+`supabase/tests/lending/*.sql`, ejecutadas con `supabase test db` en un workflow
+de GitHub Actions (`.github/workflows/lending-db.yml`) que levanta Supabase local
+con la CLI y aplica todas las migraciones.
+
+Mínimo obligatorio:
+
+1. **Vectores dorados de amortización**: los tres ejemplos de la sección 6.3
+   exactos al centavo, más casos de 1 cuota, 52 cuotas semanales y tasa 0%.
+2. **TEA**: los ejemplos de 6.3 (42.58% y 78.46%) con tolerancia de 0.01 pp.
+3. **Libro**: todo asiento balancea; intentar insertar uno desbalanceado falla.
+4. **Inmutabilidad**: `UPDATE`/`DELETE` en tablas append-only fallan.
+5. **Cascada de pagos**: pago parcial, pago exacto, excedente, pago con mora,
+   pago con varias cuotas vencidas.
+6. **Abono a capital**: reducir plazo y reducir cuota; suma de capital del
+   calendario nuevo = saldo.
+7. **Liquidación**: monto exacto liquida; monto distinto se rechaza.
+8. **Reversa**: deja saldos exactamente como antes.
+9. **Caja**: desembolso o retiro mayor que la caja se rechaza; dos desembolsos
+   concurrentes no sobregiran.
+10. **Idempotencia**: misma llave dos veces → un solo pago.
+11. **Períodos**: fecha valor en período cerrado se rechaza.
+12. **Reparto**: ejemplo de 6.10 exacto; suma de líneas = distribuible.
+13. **RLS y roles**: por cada rol, lo que puede y lo que no; un miembro de la
+    organización A no ve nada de la B; `anon` no ve nada.
+14. **Invariante contable** de 5.3 después de un escenario completo (aportes,
+    tres préstamos, pagos, un atraso, un abono, una reversa, gastos, reparto).
+
+### 12.2 App
+
+- `npm run check` = `tsc --noEmit` + `check-boundaries.mjs`.
+- Pruebas de formato de dinero (string → texto en pantalla) sin `Number` en la
+  lógica.
+- Playwright sobre el build web: flujo completo crear cliente → préstamo →
+  desembolso → pago → recibo, en 390 px y 1280 px.
+
+### 12.3 Antes de operar con dinero real
+
+- PITR (recuperación a un punto en el tiempo) activado en Supabase.
+- Respaldo semanal externo de `lending` (pg_dump a almacenamiento propio).
+- Restauración probada al menos una vez.
+- MFA activo para todos los miembros.
+
+---
+
+## 13. Fases de implementación
+
+Cada fase termina con: migración(es) aplicadas en staging, pruebas pgTAP en
+verde, `npm run check` en verde, flujo probado en el navegador, y commit en
+`main`. **No se empieza una fase con la anterior en rojo.**
+
+### F0 — Cimientos y separación
+
+- Mover `src/lib/supabase.ts` → `src/platform/supabase.ts` y extraer
+  `src/platform/session.tsx` (sesión sin familias). Re-exportes en las rutas
+  viejas.
+- Mover a `src/ui/`: `ui.tsx`, `SelectField`, `theme.ts`, `lib/confirm.ts`.
+  Re-exportes.
+- `scripts/check-boundaries.mjs` + script `check` en `package.json`.
+- Mover la puerta de espacio familiar del layout raíz al grupo de Kipo.
+- Migración `NNNN_lending_foundation.sql`: esquemas y grants. Para
+  `authenticated`: `usage` en `lending` y `lending_api`, `select` en las tablas
+  de `lending` (lo necesitan las vistas `security_invoker`; RLS filtra) y
+  `execute` solo en las RPC de `lending_api`. Ningún `insert`/`update`/`delete`
+  directo. Nada para `anon`. Además: `organizations`, `organizations`,
+  `members`, `invitations`, `counters`, `idempotency`, `approvals`, `audit_log`,
+  helpers de rol, trigger de bitácora genérico, trigger de inmutabilidad
+  genérico, `create_organization` con siembra.
+- `database/lending_schema.sql` iniciado; skill `/migrate` actualizado.
+- Workflow `lending-db.yml` con pgTAP y primeras pruebas (roles, aislamiento).
+- Pantalla de entrada: crear organización / aceptar invitación / elegir
+  organización; enrolamiento MFA.
+- Paso manual: agregar `lending_api` a "Exposed schemas" en Supabase.
+
+**Listo cuando:** se puede crear una organización, invitar a otra persona con un
+rol, y ninguna de las dos ve datos de otra organización; el check de fronteras
+falla si se agrega un import prohibido a propósito.
+
+### F1 — Clientes y productos
+
+- Tablas de clientes, identidades, referencias, documentos; bucket `lending-kyc`.
+- Productos; `preview_schedule` y `effective_annual_rate` con vectores dorados.
+- Pantallas: Clientes (lista, ficha, alta/edición, documentos), Productos,
+  Simulador.
+
+**Listo cuando:** los tres ejemplos de 6.3 aparecen idénticos en el simulador y
+en las pruebas; un cajero ve el documento enmascarado.
+
+### F2 — Libro contable, socios y caja
+
+- Libro contable: cuentas, asientos, líneas, trigger diferido de balance,
+  triggers de inmutabilidad.
+- Socios, movimientos de capital (aportes y retiros), gastos, `cash_position`.
+- Pantallas Socios y Caja y gastos.
+
+**Listo cuando:** un aporte y un gasto generan asientos balanceados; un retiro
+mayor que la caja o que el capital del socio se rechaza; la caja en pantalla =
+saldo de la cuenta 1100.
+
+### F3 — Préstamos y desembolso
+
+- Préstamos, calendarios, cuotas; estados; aprobación; desembolso con control de
+  caja y comisión descontada.
+- `loan_position`.
+- Pantallas: Nuevo préstamo, Ficha del préstamo, aprobaciones pendientes.
+
+**Listo cuando:** desembolsar mueve cartera y caja con un asiento balanceado, no
+se puede desembolsar sin caja, y el calendario guardado es idéntico al simulado.
+
+### F4 — Pagos
+
+- `preview_payment`, `record_payment` (cuota, adelanto, abono con
+  reprogramación, liquidación), mora, reversas con aprobación.
+- Recibo y estado de cuenta.
+- Pantalla Registrar pago y Cobros (sin WhatsApp).
+
+**Listo cuando:** pasan las pruebas 5–10 de la sección 12.1, el recibo muestra el
+reparto exacto de la vista previa, y la caja = aportes − retiros − desembolsos +
+cobros − gastos en un escenario completo.
+
+### F5 — Rendimientos, reparto y reportes
+
+- `portfolio_yield`, `shareholder_returns`, distribuciones, cierre de período,
+  cierre anual.
+- Reportes de la sección 11 y exportación CSV.
+- Pantalla Inicio con indicadores reales.
+
+**Listo cuando:** el ejemplo de 6.10 da exacto, y la invariante contable de 5.3
+se cumple tras el escenario completo de la prueba 14.
+
+### F6 — Cobranza y portales
+
+- `outbox`, cron, plantillas WhatsApp, consentimiento.
+- Roles `borrower` y `shareholder` con vistas restringidas a lo propio.
+- Portal del cliente (saldo, próxima cuota, recibos) y del socio (capital,
+  rendimientos).
+
+### F7 — Endurecimiento y ensayo de separación
+
+- Revisión de seguridad completa (subagente `supabase-rls-reviewer` adaptado a
+  `lending` + revisión manual).
+- Reestructuración y castigo con estimación.
+- Exportaciones XLSX/PDF.
+- **Ensayo del runbook 3.5** contra un proyecto de staging, con verificación de
+  totales.
+
+---
+
+## 14. Cumplimiento (validar con abogado y contador)
+
+> Esto no es asesoría legal. Asumo El Salvador por el contexto (USD); confirmar.
+> Antes de prestar a terceros con fondos de socios, revisar con un abogado y un
+> contador local.
+
+- **Tasas máximas.** Existe una ley contra la usura con topes de tasa que publica
+  periódicamente el Banco Central de Reserva. Verificar cómo se mide el tope
+  (¿TEA con comisiones?) y si incluye la mora. El sistema ya tiene
+  `max_annual_effective_rate` para aplicarlo.
+- **Protección al consumidor.** Informar costo total, TEA, comisiones y reglas de
+  mora antes de firmar, y entregar recibos. El plan de pagos y el recibo de 9.4
+  están pensados para eso.
+- **Captar dinero del público** (ahorros, depósitos) es actividad regulada; los
+  aportes de socios a una sociedad o cooperativa constituida son otra figura.
+  No habilitar ahorro sin autorización.
+- **Cooperativa.** Constituirla implica registro ante la autoridad de
+  cooperativas y, según tamaño, supervisión financiera; suelen exigir reserva
+  legal (por eso `legal_reserve_pct`), contabilidad formal y reportes.
+- **Prevención de lavado de dinero.** Identificación del cliente, registro de
+  pagos en efectivo grandes y posibles reportes. El sistema guarda identidad y
+  método de pago; agregar alerta por umbral cuando se defina.
+- **Datos personales.** Consentimiento, finalidad, acceso restringido y
+  derecho de rectificación; política de privacidad propia del módulo.
+
+---
+
+## 15. Decisiones pendientes (con valor por defecto)
+
+| # | Pregunta | Default propuesto |
+|---|---|---|
+| 1 | País y moneda | El Salvador, USD |
+| 2 | Métodos a soportar | Francés, alemán y flat |
+| 3 | Frecuencias | Semanal, quincenal (14 días), bimensual (15 y último), mensual |
+| 4 | Mora | Interés moratorio anual sobre capital vencido, 3 días de gracia, sin cargo fijo |
+| 5 | Abono a capital | La persona elige reducir plazo o cuota en cada abono |
+| 6 | Adelanto en préstamos flat | Interés prorrateado (`prorated`) |
+| 7 | Comisión de apertura | Descontada del desembolso |
+| 8 | Reserva legal al repartir | 0% ahora; 10% (u otro según la ley) al ser cooperativa |
+| 9 | Período de reparto | Anual (año calendario) |
+| 10 | Doble control | Apagado mientras haya un solo admin; umbral $1,000 |
+| 11 | Quién opera | ¿Solo tú o habrá asesores y cajeros? (afecta F0 y F6) |
+| 12 | Vencimientos en fin de semana o feriado | No se mueven en v1 |
+| 13 | Crear organizaciones | Solo por invitación del dueño de Kipo (no autoservicio) |
+| 14 | Nombre del módulo | "Kipo Créditos" |
+
+---
+
+## 16. Riesgos y mitigación
+
+| Riesgo | Mitigación |
+|---|---|
+| Error de cálculo con dinero real | Cálculo único en SQL, vectores dorados, vista previa = escritura |
+| Pago duplicado por doble toque o reintento | Llave de idempotencia por operación |
+| Edición "silenciosa" de montos | Append-only + bitácora + reversas con motivo |
+| Fuga de datos entre organizaciones | API reducida + RLS + pruebas por rol |
+| Acceso con contraseña robada | MFA obligatorio |
+| Pérdida de datos | PITR + respaldo externo + restauración probada |
+| Acoplamiento accidental con Kipo | Esquemas separados, check de fronteras, ensayo de separación |
+| Incumplimiento legal | Tope de tasa configurable, TEA visible, revisión legal antes de operar |
+| Crecimiento del alcance | Fases cerradas con criterios de "listo" |
+
+### Registro de discrepancias
+
+_(Quien implemente anota aquí lo que el plan no previó y cómo se resolvió.)_
