@@ -1141,6 +1141,9 @@ se cumple tras el escenario completo de la prueba 14.
 
 ### 15.2 Por confirmar (se usa el default mientras tanto)
 
+5a y 5b quedan **pendientes de definir por el dueño**: no se implementan hasta
+que se decidan (se necesitan en F4, no antes).
+
 | # | Pregunta | Default propuesto |
 |---|---|---|
 | 5a | Abono con cuotas atrasadas | Primero cubre lo vencido y el resto va a capital |
