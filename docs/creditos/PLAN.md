@@ -2,7 +2,8 @@
 
 Módulo de préstamos, cobros y capital de socios, construido dentro de Kipo pero
 separable. Pensado para operar hoy como prestamista pequeño y crecer a micro
-cooperativa.
+cooperativa. Opera en **El Salvador, en USD**, y hoy con **un solo operador**
+(el dueño), pero la base ya soporta varios miembros con roles.
 
 Este documento es la referencia de implementación. Lo escribe la fase de diseño
 (Opus) y lo ejecuta la fase de construcción (Sonnet). **Si algo de aquí choca con
@@ -16,9 +17,11 @@ sección 16 y decide con el dueño del producto.**
 **Qué es.** Una segunda app dentro de Kipo, "Kipo Créditos", para:
 
 - Guardar la ficha de cada cliente (datos personales, documentos, historial).
-- Crear préstamos con su tabla de pagos (francés, alemán o interés flat; semanal,
-  quincenal o mensual), con la tasa efectiva anual (TEA) siempre visible.
-- Registrar pagos de cuota, abonos a capital y liquidaciones, con recibo.
+- Definir **planes de pago** (método francés, alemán o flat; frecuencia semanal,
+  quincenal, bimensual o mensual; tasa; mora) y crear préstamos a partir de un
+  plan, con la tasa efectiva anual (TEA) siempre visible.
+- Registrar pagos de cuota, abonos a capital (sin penalización, directo al
+  capital) y liquidaciones, con recibo.
 - Llevar el capital de los socios (aportes y retiros) y la caja disponible.
 - Calcular rendimientos anuales de la cartera y repartir utilidades entre socios
   de forma proporcional y justa (por capital-días).
@@ -39,7 +42,8 @@ sección 16 y decide con el dueño del producto.**
    error se corrige con un asiento de reversa. Los saldos, la caja y las
    utilidades se derivan del libro, así siempre cuadran y son auditables.
 4. **Seguridad por capas.** RLS en todas las tablas, roles por organización,
-   doble autorización para operaciones sensibles, MFA obligatorio, idempotencia
+   doble autorización activable para operaciones sensibles (hoy apagada: un
+   solo operador, con motivo obligatorio), MFA obligatorio, idempotencia
    en cada operación (un pago no se registra dos veces aunque se repita el
    envío), bitácora inmutable y cierre de períodos.
 5. **Frontera de código verificable.** El código del módulo vive en
@@ -47,7 +51,7 @@ sección 16 y decide con el dueño del producto.**
    `mobile/src/ui/`. Un script en `npm run check` rompe el build si alguien cruza
    la frontera.
 
-**Fases** (sección 13): F0 cimientos → F1 clientes y productos → F2 libro
+**Fases** (sección 13): F0 cimientos → F1 clientes y planes de pago → F2 libro
 contable, socios y caja → F3 préstamos y desembolso → F4 pagos → F5 rendimientos
 y reparto → F6 cobranza y portal del cliente → F7 endurecimiento y ensayo de
 separación.
@@ -60,12 +64,18 @@ separación.
 
 - Organizaciones (el "banco"/prestamista) con miembros y roles.
 - Clientes: ficha, documentos de identidad, referencias, estado.
-- Productos de crédito configurables.
+- Planes de pago configurables: cada plan elige método, frecuencia, tasa,
+  comisión, límites y reglas de mora. Todos los métodos y frecuencias están
+  habilitados; se escogen al crear el plan.
+- Tabla de tasas máximas legales vigentes (BCR) por segmento; ningún plan ni
+  préstamo puede superarlas.
 - Simulador de préstamo con tabla de pagos y TEA.
 - Préstamos: borrador → aprobación → desembolso → activo → pagado / castigado.
-- Pagos: cuota normal, adelanto, abono a capital (reduce plazo o cuota),
-  liquidación total, reversa autorizada.
-- Mora: días de atraso, interés moratorio, cargo fijo opcional.
+- Pagos: cuota normal, adelanto, abono a capital sin penalización (100% al
+  capital; reduce plazo o cuota), liquidación total, reversa autorizada.
+- Mora: días de atraso siempre visibles; interés moratorio **apagado por
+  defecto**, activable por organización y definido por plan, solo sobre capital
+  vencido y dentro del tope legal (sección 6.11). Sin cargos fijos por atraso.
 - Socios: aportes, retiros, saldo de capital, participación.
 - Caja: saldo disponible derivado del libro; no se puede prestar o retirar más de
   lo que hay.
@@ -233,14 +243,29 @@ status ('active'|'suspended'), settings jsonb, closed_through date null`
 
 | Clave | Default | Uso |
 |---|---|---|
-| `max_annual_effective_rate` | null | Tope legal de TEA; bloquea productos/préstamos por encima |
 | `require_mfa` | true | Exige `aal2` para escribir |
-| `dual_control` | false | Activa doble autorización (requiere ≥2 admins) |
+| `dual_control` | false | Activa doble autorización (requiere ≥2 admins; con un solo operador queda apagado) |
 | `dual_control_threshold` | 1000.00 | Monto desde el cual un desembolso requiere segundo aprobador |
-| `grace_days` | 3 | Días de gracia antes de cobrar mora |
+| `late_interest_enabled` | **false** | Interruptor general de mora. Apagado: no se cobra mora a nadie aunque el plan la defina |
+| `late_interest_enabled_on` | null | Fecha desde la que se activó; la mora nunca se calcula por días anteriores a esta fecha |
+| `grace_days` | 3 | Días de gracia por defecto (el plan puede definir otro) |
 | `legal_reserve_pct` | 0 | % de utilidad a reserva antes de repartir |
-| `flat_prepayment_policy` | 'prorated' | Interés al liquidar un préstamo flat |
 | `receipt_footer` | '' | Texto legal del recibo |
+
+`country = 'SV'` y `currency = 'USD'` para la organización inicial. Activar o
+desactivar la mora es una operación de `owner`, exige motivo y queda en la
+bitácora; apagarla aplica de inmediato, encenderla solo hacia adelante.
+
+**`lending.legal_rate_caps`** — tasas máximas legales que publica el Banco
+Central de Reserva (BCR) según la Ley contra la Usura.
+`org_id, segment ('consumo'|'microcredito'|'empresa'|'vivienda'|'otro'),
+max_effective_annual_rate numeric(12,8), valid_from date, valid_to date,
+source text` (p. ej. "BCR, tasas máximas vigentes, publicación del …"),
+`loaded_by, created_at` — sin traslapes por `(org_id, segment)`
+(restricción de exclusión sobre el rango de fechas). Append-only: una
+corrección cierra el tramo y crea otro. La carga el owner desde la publicación
+oficial; la app avisa 15 días antes de que venza el tramo vigente y bloquea
+préstamos nuevos si no hay uno vigente.
 
 **`lending.members`** `org_id, auth_user_id → auth.users, role, status,
 display_name` — único `(org_id, auth_user_id)`.
@@ -262,7 +287,10 @@ Se incrementan con `update … returning` dentro de la transacción.
 **`lending.approvals`** `org_id, action ('disburse'|'reverse_payment'|
 'capital_withdrawal'|'write_off'|'post_distribution'), target_id, payload jsonb,
 status ('pending'|'approved'|'rejected'), requested_by, decided_by, decided_at,
-reason` — chequeo: `decided_by <> requested_by`.
+reason` — si `dual_control` está activo, la RPC exige `decided_by <>
+requested_by`. Con un solo operador (`dual_control = false`) las acciones
+sensibles se ejecutan directo, pero piden motivo y quedan en la bitácora con
+`self_approved = true`; la tabla queda lista para cuando haya más personas.
 
 ### 4.2 Clientes
 
@@ -282,32 +310,47 @@ doc_number_hash (sha256 normalizado, para búsqueda y unicidad)` — único
 'proof_income'|'contract'|'other'), storage_path, mime, size_bytes` — los
 archivos en `lending-kyc/{org_id}/{client_id}/…`.
 
-### 4.3 Productos y préstamos
+### 4.3 Planes de pago y préstamos
 
-**`lending.loan_products`**
-`name, method ('french'|'german'|'flat'), frequency ('weekly'|'biweekly'|
+En la interfaz se llaman **Planes de pago** ("Plan Semanal 8 semanas", "Plan
+Mensual 12 meses"…). Todos los métodos y frecuencias están habilitados en el
+sistema; cada plan escoge uno de cada uno.
+
+**`lending.loan_plans`**
+`name, description, segment` (segmento BCR para el tope legal),
+`method ('french'|'german'|'flat'), frequency ('weekly'|'biweekly'|
 'semimonthly'|'monthly'), annual_rate numeric(12,8)` (tasa nominal anual),
 `min_amount, max_amount, min_term, max_term, origination_fee_pct numeric(7,4),
-origination_fee_mode ('deducted'|'financed'|'upfront'), late_interest_annual
-numeric(12,8), late_fixed_fee numeric(14,2), grace_days int null` (null = usa
+origination_fee_mode ('deducted'|'financed'|'upfront'),
+late_interest_annual numeric(12,8) default 0` (sobretasa moratoria anual sobre
+capital vencido; 0 = el plan no tiene mora), `grace_days int null` (null = usa
 el de la organización), `active bool`
+
+Al guardar un plan, la RPC valida contra `legal_rate_caps` vigente de su
+segmento: la TEA del peor caso (plazo mínimo con comisión) y la TEA + sobretasa
+moratoria no pueden superar el tope. Un plan con préstamos no se edita en sus
+términos financieros: se desactiva y se crea otro.
 
 **`lending.loans`**
 ```
-code text, client_id, product_id,
+code text, client_id, plan_id,
 principal numeric(14,2) check (principal > 0),
 method, frequency, annual_rate, term_count int check (term_count > 0),
 first_due_date date,
 origination_fee numeric(14,2) default 0,
 effective_annual_rate numeric(12,8),     -- TEA calculada al crear
+segment text, legal_cap_rate numeric(12,8),  -- tope vigente al crear (copia)
+late_interest_annual numeric(12,8) default 0, grace_days int,  -- cláusula de mora del contrato
 status text check (status in ('draft','pending_approval','approved','active',
                               'paid_off','written_off','cancelled')),
 purpose text, collateral text, co_signer jsonb,
 submitted_by, approved_by, approved_at, disbursed_by, disbursed_on date,
 closed_on date
 ```
-Los términos financieros se copian del producto al crear el préstamo (cambiar el
-producto después no afecta préstamos existentes).
+Los términos financieros (incluida la cláusula de mora) se copian del plan al
+crear el préstamo; cambiar el plan después no afecta préstamos existentes. Solo
+se puede cobrar mora a un préstamo cuyo contrato la incluye
+(`late_interest_annual > 0`) y mientras el interruptor general esté encendido.
 
 **`lending.loan_schedules`** `loan_id, version int, reason ('original'|
 'prepayment_reduce_term'|'prepayment_reduce_installment'|'restructure'),
@@ -339,8 +382,9 @@ Una reversa es otra fila con `amount` igual, `reverses_payment_id` apuntando al
 original y sus asignaciones con signo negativo. Una vista expone `is_reversed`.
 
 **`lending.payment_allocations`**
-`payment_id, installment_id null, component ('penalty'|'late_fee'|'fee'|
-'interest'|'principal'), amount numeric(14,2)` — `amount` puede ser negativo
+`payment_id, installment_id null, component ('penalty'|'fee'|
+'interest'|'principal'), amount numeric(14,2)` (`penalty` = interés moratorio;
+no hay componente de cargo fijo por atraso en v1) — `amount` puede ser negativo
 solo si el pago es una reversa. Invariante: la suma de asignaciones = monto del
 pago (con signo).
 
@@ -519,9 +563,10 @@ el contrato y en la ficha del préstamo.
 Función `lending.effective_annual_rate(flujos)`: resuelve la TIR por período con
 Newton-Raphson (con bisección de respaldo) sobre el flujo real del cliente
 (recibe principal − comisión descontada; paga las cuotas), y anualiza:
-`TEA = (1 + tir)^periodos_por_año − 1`. Incluye comisiones. Si la organización
-tiene `max_annual_effective_rate`, la creación del préstamo se rechaza por encima
-del tope.
+`TEA = (1 + tir)^periodos_por_año − 1`. Incluye comisiones. La creación del
+préstamo se rechaza (`LND010`) si no hay tope vigente para su segmento en
+`legal_rate_caps`, si la TEA lo supera, o si TEA + sobretasa moratoria lo
+supera. El tope usado queda copiado en el préstamo.
 
 ### 6.5 Estado del préstamo a una fecha
 
@@ -529,11 +574,14 @@ del tope.
 
 - `principal_outstanding`, `interest_due_unpaid`, `fees_due_unpaid`.
 - Cuotas vencidas, `days_past_due` (desde la cuota impaga más antigua).
-- `penalty_due`: por cada cuota vencida, si los días de atraso superan la gracia,
-  `capital vencido × late_interest_annual / 365 × días de atraso` más
-  `late_fixed_fee` una vez por cuota atrasada.
+- `penalty_due`: 0 si la mora está apagada o el contrato no la incluye. Si no,
+  por cada cuota vencida cuyo atraso supera la gracia:
+  `capital vencido de esa cuota × late_interest_annual / 365 × días`, donde los
+  días se cuentan desde el vencimiento pero nunca antes de
+  `late_interest_enabled_on`. Nunca sobre intereses ni sobre mora (sin
+  capitalización). Redondeo al centavo por cuota.
 - `accrued_interest_current_period`: interés del período en curso prorrateado
-  por días reales (para liquidación y abonos).
+  por días reales (para liquidación).
 - `payoff_amount`: lo necesario para cancelar todo hoy.
 - `next_installment` (número, fecha, monto).
 
@@ -544,37 +592,51 @@ Es la misma función que usan la pantalla, el recibo, la cobranza y los reportes
 Para pagos `installment`, de la cuota impaga más antigua hacia la más nueva, y
 dentro de cada cuota en este orden:
 
-1. Mora (interés moratorio)
-2. Cargo fijo por atraso
-3. Comisiones
-4. Interés
-5. Capital
+1. Mora (interés moratorio, si aplica)
+2. Comisiones
+3. Interés
+4. Capital
 
 Si sobra después de cubrir todo lo vencido, el excedente se aplica a la(s)
 siguiente(s) cuota(s) en el mismo orden (adelanto). La vista previa muestra
 exactamente cómo se repartirá cada centavo.
 
-### 6.7 Abono a capital
+### 6.7 Abono a capital (sin penalización, directo al capital)
 
-1. Primero se cubre todo lo vencido (cascada normal). Un abono no puede saltarse
-   la mora.
-2. Se cobra el interés del período en curso prorrateado a la fecha del abono.
-3. El resto reduce capital.
-4. Se crea una nueva versión del calendario desde la siguiente cuota:
-   - **Reducir plazo**: misma cuota, menos cuotas.
+Decisión del dueño: el cliente puede adelantar capital cuando quiera, **sin
+penalización ni comisión**, y el abono **va completo al capital**.
+
+1. **Primero lo vencido.** Si el préstamo tiene cuotas vencidas, el mismo pago
+   cubre primero lo vencido con la cascada normal (6.6) y solo el resto es
+   abono. La vista previa lo muestra separado: "$40.00 a tu cuota atrasada,
+   $160.00 a capital". Un préstamo al día abona el 100%.
+2. **El abono reduce capital al instante**, a la fecha valor. No se cobra
+   interés en el momento del abono.
+3. **Interés del período en curso** (se cobra en la próxima cuota, no en el
+   abono): saldo anterior × tasa diaria × días transcurridos del período +
+   saldo nuevo × tasa diaria × días restantes. Es solo el interés que el dinero
+   realmente generó; el cliente ahorra desde el día del abono.
+4. **Nuevo calendario** desde la siguiente cuota (versión nueva):
+   - **Reducir plazo** (default, ahorra más interés): misma cuota, menos cuotas;
+     la última se ajusta.
    - **Reducir cuota**: mismas fechas, cuota menor.
 5. Las cuotas futuras de la versión anterior quedan `superseded`.
-
-Para préstamos **flat**, el interés del calendario es contractual: la política
-`flat_prepayment_policy` decide si al adelantar se cobra todo el interés
-restante (`full`) o solo el devengado (`prorated`, default, más justo y el más
-defendible ante protección al consumidor).
+6. **Préstamos flat**: el interés restante se recalcula sobre el saldo nuevo
+   (saldo × tasa del período por cada cuota restante). Nunca se cobra el
+   interés de períodos futuros que ya no se usarán.
+7. **Abono que cubre todo el capital** = liquidación (6.8): capital + interés
+   devengado a la fecha. Así no existe el atajo de "abonar todo" para evitar el
+   interés de los días ya corridos.
+8. Mínimo de abono: $1.00 (configurable por plan); máximo: el capital
+   pendiente.
 
 ### 6.8 Liquidación total
 
-`payoff` = `payoff_amount` de `loan_position` a la fecha valor. Si el monto no
-coincide exactamente, la RPC lo rechaza (la pantalla siempre trae el número de la
-vista previa). Al liquidar, el préstamo pasa a `paid_off` con `closed_on`.
+`payoff` = `payoff_amount` de `loan_position` a la fecha valor = capital
+pendiente + lo vencido + interés del período en curso prorrateado por días (sin
+penalización por pago anticipado, también en flat). Si el monto no coincide
+exactamente, la RPC lo rechaza (la pantalla siempre trae el número de la vista
+previa). Al liquidar, el préstamo pasa a `paid_off` con `closed_on`.
 
 ### 6.9 Rendimientos
 
@@ -603,6 +665,33 @@ Flujo: `propose_distribution` (borrador con líneas) → revisar → `approve` (
 admin si `dual_control`) → `post` (asientos 3300 → 3200/2100) → por socio
 `pagar` (2100 → caja) o `reinvertir` (2100 → 3100 capital).
 
+### 6.11 Reglas de mora (El Salvador)
+
+La mora está **apagada** hasta que el dueño decida activarla. El diseño es
+conservador para quedar dentro de la Ley contra la Usura, la Ley de Protección
+al Consumidor (Defensoría del Consumidor) y el Código de Comercio; la lectura
+exacta de cada norma la confirma un abogado antes de activarla (sección 14).
+
+1. **Solo si el contrato la incluye.** La sobretasa sale del plan y se copia al
+   préstamo; se muestra en el plan de pagos y en el contrato antes de firmar.
+   Préstamos creados sin cláusula de mora nunca la pagan.
+2. **Solo sobre capital vencido**, nunca sobre intereses, comisiones ni mora
+   anterior (sin anatocismo / capitalización).
+3. **Dentro del tope legal.** TEA del contrato + sobretasa moratoria ≤ tasa
+   máxima del BCR vigente para el segmento. Validado al crear el plan y el
+   préstamo.
+4. **Sin cargos fijos** por atraso ni "gastos de cobranza" en v1. Agregar
+   cualquier cargo requiere validación legal y una migración nueva.
+5. **Días de gracia** (3 por defecto): si paga dentro de la gracia, no hay mora.
+6. **Sin retroactividad.** Encender el interruptor no cobra días anteriores a la
+   fecha de activación. Apagarlo deja de calcular desde ese día (la mora ya
+   cobrada no se toca).
+7. **Condonación.** El owner puede condonar mora de un préstamo con motivo
+   (asiento de reversa del ingreso 4300 si ya se cobró, o simplemente no se
+   cobra si está pendiente); queda en la bitácora.
+8. **Transparencia.** El recibo separa mora, interés y capital; el estado de
+   cuenta muestra días de atraso y cómo se calculó la mora.
+
 ---
 
 ## 7. Seguridad
@@ -622,7 +711,8 @@ admin si `dual_control`) → `post` (asientos 3300 → 3200/2100) → por socio
 | Aprobar reversa | ✓ | ✓ | — | — | — |
 | Aportes y retiros de socios | ✓ | ✓ | — | — | — |
 | Gastos | ✓ | ✓ | — | — | — |
-| Productos y configuración | ✓ | ✓ | — | — | — |
+| Planes de pago, tasas máximas y configuración | ✓ | ✓ | — | — | — |
+| Activar/desactivar mora, condonar mora | ✓ | — | — | — | — |
 | Miembros y roles | ✓ | ✓ (no owners) | — | — | — |
 | Reparto de utilidades, cierre de período | ✓ | — | — | — | — |
 | Bitácora | ✓ | ✓ | — | — | ✓ |
@@ -639,10 +729,13 @@ admin si `dual_control`) → `post` (asientos 3300 → 3200/2100) → por socio
    `assert_role(org, roles[])` (lanza excepción), `assert_aal2(org)`.
 4. **MFA.** Supabase Auth con TOTP. Si `require_mfa`, toda RPC de escritura exige
    `auth.jwt() ->> 'aal' = 'aal2'`. La app guía el enrolamiento la primera vez.
+   Como hay un solo operador, el enrolamiento pide **dos factores** (teléfono
+   principal y uno de respaldo) para no quedar fuera si se pierde el celular.
 5. **Doble control** (`dual_control = true`): desembolsos ≥ umbral, reversas,
    retiros de capital, castigos y reparto pasan por `approvals` y requieren otra
-   persona. Con un solo admin, la opción queda deshabilitada y la bitácora lo
-   deja registrado.
+   persona. **Hoy opera una sola persona**, así que queda apagado: esas
+   acciones piden motivo obligatorio y se registran como auto-aprobadas en la
+   bitácora. Se activa en Configuración cuando haya un segundo admin.
 6. **Idempotencia** en toda RPC de escritura (sección 4.1).
 7. **Concurrencia.** `for update` sobre el préstamo al pagar; advisory lock por
    organización al tocar caja (desembolso, retiro, gasto, reparto pagado).
@@ -653,8 +746,8 @@ admin si `dual_control`) → `post` (asientos 3300 → 3200/2100) → por socio
     firmadas de corta vida; política de Storage por `org_id` en la ruta.
     Límite de tamaño y tipos MIME en el bucket.
 11. **Validación de entradas** en SQL: montos > 0 con 2 decimales, fechas dentro
-    de ±1 año de hoy, plazos y montos dentro de los límites del producto, tasas
-    dentro del tope.
+    de ±1 año de hoy, plazos y montos dentro de los límites del plan, tasas
+    dentro del tope legal vigente.
 12. **Errores claros.** Las RPC lanzan excepciones con código propio
     (`LND001 saldo de caja insuficiente`, etc.) que la app traduce a mensajes
     humanos. Lista en `src/lending/api/errors.ts`.
@@ -678,11 +771,17 @@ Firmas orientativas. Toda RPC de escritura recibe `p_org_id uuid` y
 - `set_client_status(org, client_id, status, reason)`
 - `register_client_document(org, client_id, kind, storage_path, mime, size)`
 
-### Productos y préstamos
-- `upsert_loan_product(org, product jsonb)`
+### Planes de pago, tasas máximas y préstamos
+- `upsert_loan_plan(org, plan jsonb)` (valida contra el tope del segmento)
+- `add_legal_rate_cap(org, segment, max_effective_annual_rate, valid_from,
+  valid_to, source)`
+- `set_late_interest(org, enabled bool, reason)` (solo owner)
+- `waive_penalty(org, loan_id, amount, reason, key)` (solo owner)
 - `preview_schedule(org, method, frequency, principal, annual_rate, term_count,
   first_due_date, origination_fee_pct, fee_mode)` → cuotas, totales, TEA
-- `create_loan(org, client_id, product_id, terms jsonb, key)` → borrador
+- `create_loan(org, client_id, plan_id, terms jsonb, key)` → borrador
+  (con un solo operador, la pantalla ofrece "Crear y aprobar" en un paso; por
+  dentro siguen siendo dos RPC y dos eventos de bitácora)
 - `submit_loan`, `approve_loan`, `reject_loan`, `cancel_loan`
 - `disburse_loan(org, loan_id, disbursed_on, method, reference, key)`
 - `loan_position(org, loan_id, as_of)`
@@ -751,9 +850,10 @@ Bitácora, Volver a Kipo.
 2. **Clientes**: búsqueda por nombre, código o documento; ficha con datos,
    documentos, préstamos (activos e históricos), historial de pagos y
    calificación interna.
-3. **Simulador / Nuevo préstamo**: cliente → producto → monto, plazo, tasa,
-   primera fecha → tabla en vivo, cuota, total a pagar, TEA → guardar borrador o
-   enviar a aprobación.
+3. **Simulador / Nuevo préstamo**: cliente → plan de pago → monto, plazo
+   (dentro de los límites del plan), primera fecha → tabla en vivo, cuota, total
+   a pagar, TEA, tope legal y cláusula de mora → guardar borrador o crear y
+   aprobar.
 4. **Ficha del préstamo**: estado, saldo, próxima cuota, atraso, monto para
    liquidar hoy; pestañas Calendario (cuotas con estado), Pagos, Documentos,
    Bitácora; acciones Registrar pago, Abonar a capital, Liquidar, Imprimir estado
@@ -769,14 +869,17 @@ Bitácora, Volver a Kipo.
    reparto propuesta, pagar o reinvertir por socio.
 10. **Reportes**: cartera, antigüedad de mora, estado de resultados, balance,
     flujo de caja; exportar CSV.
-11. **Configuración**: organización, productos, miembros y roles, tope de tasa,
-    doble control, MFA, cierre de período.
+11. **Configuración**: organización, **planes de pago** (crear, duplicar,
+    desactivar), tasas máximas BCR por segmento, mora (interruptor con motivo),
+    miembros y roles, doble control, MFA, cierre de período.
 12. **Bitácora**: quién hizo qué y cuándo, filtrable.
 
 ### 9.4 Documentos para el cliente final
 
 - **Plan de pagos / contrato resumido**: monto, tasa nominal, TEA, comisiones,
-  calendario, total a pagar, reglas de mora. Se genera desde el simulador.
+  calendario, total a pagar, derecho a abonar a capital sin penalización y
+  reglas de mora (o "Este préstamo no cobra interés moratorio"). Se genera desde
+  el simulador.
 - **Recibo**: número correlativo, fecha, cliente, préstamo, monto, cómo se
   aplicó, saldo nuevo, próxima cuota.
 - **Estado de cuenta**: a una fecha, con todos los pagos y el saldo.
@@ -792,6 +895,11 @@ Bitácora, Volver a Kipo.
 - El cliente debe haber dado consentimiento (campo `whatsapp_opt_in` en la
   ficha); se registra fecha.
 - Reintentos con backoff; fallos visibles en la pantalla de Cobros.
+- **Cobranza respetuosa** (Ley de Protección al Consumidor): solo se contacta
+  al cliente (nunca a referencias, empleador o familiares para presionar), en
+  horario razonable (configurable, por defecto 8:00–18:00 de lunes a sábado),
+  con mensajes que identifican al prestamista, sin amenazas ni lenguaje
+  ofensivo, y con opción de dejar de recibir recordatorios.
 
 ---
 
@@ -828,8 +936,10 @@ Mínimo obligatorio:
 4. **Inmutabilidad**: `UPDATE`/`DELETE` en tablas append-only fallan.
 5. **Cascada de pagos**: pago parcial, pago exacto, excedente, pago con mora,
    pago con varias cuotas vencidas.
-6. **Abono a capital**: reducir plazo y reducir cuota; suma de capital del
-   calendario nuevo = saldo.
+6. **Abono a capital**: 100% a capital estando al día; con atraso, primero lo
+   vencido; reducir plazo y reducir cuota; suma de capital del calendario nuevo =
+   saldo; interés del período partido por días; flat recalculado sobre saldo
+   nuevo; abono ≥ capital se trata como liquidación.
 7. **Liquidación**: monto exacto liquida; monto distinto se rechaza.
 8. **Reversa**: deja saldos exactamente como antes.
 9. **Caja**: desembolso o retiro mayor que la caja se rechaza; dos desembolsos
@@ -838,9 +948,15 @@ Mínimo obligatorio:
 11. **Períodos**: fecha valor en período cerrado se rechaza.
 12. **Reparto**: ejemplo de 6.10 exacto; suma de líneas = distribuible.
 13. **RLS y roles**: por cada rol, lo que puede y lo que no; un miembro de la
-    organización A no ve nada de la B; `anon` no ve nada.
+    organización A no ve nada de la B; `anon` no ve nada (con usuarios
+    sintéticos de prueba: no hace falta una segunda persona real).
 14. **Invariante contable** de 5.3 después de un escenario completo (aportes,
     tres préstamos, pagos, un atraso, un abono, una reversa, gastos, reparto).
+15. **Mora**: apagada → 0 siempre; préstamo sin cláusula → 0 con el interruptor
+    encendido; dentro de la gracia → 0; nunca días anteriores a la activación;
+    base = solo capital vencido; condonación.
+16. **Tope legal**: plan o préstamo sin tope vigente, o con TEA (o TEA + mora)
+    por encima, se rechaza; tramos de `legal_rate_caps` no se traslapan.
 
 ### 12.2 App
 
@@ -884,23 +1000,29 @@ verde, `npm run check` en verde, flujo probado en el navegador, y commit en
   genérico, `create_organization` con siembra.
 - `database/lending_schema.sql` iniciado; skill `/migrate` actualizado.
 - Workflow `lending-db.yml` con pgTAP y primeras pruebas (roles, aislamiento).
-- Pantalla de entrada: crear organización / aceptar invitación / elegir
-  organización; enrolamiento MFA.
+- Pantalla de entrada: crear organización / elegir organización;
+  enrolamiento MFA con factor de respaldo. (Aceptar invitación queda en la
+  base y se habilita en pantalla cuando se sumen asesores o cajeros.)
 - Paso manual: agregar `lending_api` a "Exposed schemas" en Supabase.
 
-**Listo cuando:** se puede crear una organización, invitar a otra persona con un
-rol, y ninguna de las dos ve datos de otra organización; el check de fronteras
-falla si se agrega un import prohibido a propósito.
+**Listo cuando:** puedes crear tu organización como owner con MFA; las pruebas
+pgTAP con usuarios sintéticos demuestran que ningún usuario ve datos de otra
+organización y que cada rol solo hace lo suyo; el check de fronteras falla si se
+agrega un import prohibido a propósito.
 
-### F1 — Clientes y productos
+### F1 — Clientes y planes de pago
 
 - Tablas de clientes, identidades, referencias, documentos; bucket `lending-kyc`.
-- Productos; `preview_schedule` y `effective_annual_rate` con vectores dorados.
-- Pantallas: Clientes (lista, ficha, alta/edición, documentos), Productos,
-  Simulador.
+- `legal_rate_caps` y pantalla para cargar las tasas máximas del BCR.
+- Planes de pago (todos los métodos y frecuencias habilitados; cada plan elige
+  los suyos y su cláusula de mora); `preview_schedule` y
+  `effective_annual_rate` con vectores dorados.
+- Pantallas: Clientes (lista, ficha, alta/edición, documentos), Planes de pago,
+  Tasas máximas, Simulador.
 
 **Listo cuando:** los tres ejemplos de 6.3 aparecen idénticos en el simulador y
-en las pruebas; un cajero ve el documento enmascarado.
+en las pruebas; un plan por encima del tope se rechaza; un cajero ve el
+documento enmascarado.
 
 ### F2 — Libro contable, socios y caja
 
@@ -925,12 +1047,14 @@ se puede desembolsar sin caja, y el calendario guardado es idéntico al simulado
 
 ### F4 — Pagos
 
-- `preview_payment`, `record_payment` (cuota, adelanto, abono con
-  reprogramación, liquidación), mora, reversas con aprobación.
+- `preview_payment`, `record_payment` (cuota, adelanto, abono sin penalización
+  con reprogramación, liquidación), reversas con motivo.
+- Mora según 6.11, construida y probada pero **apagada**; interruptor y
+  condonación en Configuración.
 - Recibo y estado de cuenta.
 - Pantalla Registrar pago y Cobros (sin WhatsApp).
 
-**Listo cuando:** pasan las pruebas 5–10 de la sección 12.1, el recibo muestra el
+**Listo cuando:** pasan las pruebas 5–10, 15 y 16 de la sección 12.1, el recibo muestra el
 reparto exacto de la vista previa, y la caja = aportes − retiros − desembolsos +
 cobros − gastos en un escenario completo.
 
@@ -964,17 +1088,28 @@ se cumple tras el escenario completo de la prueba 14.
 
 ## 14. Cumplimiento (validar con abogado y contador)
 
-> Esto no es asesoría legal. Asumo El Salvador por el contexto (USD); confirmar.
-> Antes de prestar a terceros con fondos de socios, revisar con un abogado y un
-> contador local.
+> Esto no es asesoría legal. Jurisdicción confirmada: **El Salvador, USD**.
+> Antes de prestar a terceros con fondos de socios, y antes de encender la mora,
+> revisar con un abogado y un contador salvadoreños. Las referencias a leyes
+> son orientativas: el abogado confirma artículos, vigencia y cómo aplican a un
+> prestamista no supervisado.
 
-- **Tasas máximas.** Existe una ley contra la usura con topes de tasa que publica
-  periódicamente el Banco Central de Reserva. Verificar cómo se mide el tope
-  (¿TEA con comisiones?) y si incluye la mora. El sistema ya tiene
-  `max_annual_effective_rate` para aplicarlo.
-- **Protección al consumidor.** Informar costo total, TEA, comisiones y reglas de
-  mora antes de firmar, y entregar recibos. El plan de pagos y el recibo de 9.4
-  están pensados para eso.
+- **Ley contra la Usura / tasas máximas del BCR.** El BCR publica
+  periódicamente tasas máximas por segmento de crédito; cobrar por encima es
+  usura. El sistema las guarda en `legal_rate_caps` con su fuente y vigencia,
+  compara contra la **TEA con comisiones** (la medida más conservadora) y suma
+  la mora al compararla. Confirmar con el abogado: el segmento que aplica a
+  cada plan, cómo se mide el tope y si un prestamista no supervisado debe
+  registrarse o reportar sus tasas.
+- **Ley de Protección al Consumidor (Defensoría del Consumidor).** Informar
+  antes de firmar el monto, la tasa nominal y la TEA, comisiones, costo total,
+  calendario y reglas de mora; entregar recibo de cada pago y estado de cuenta
+  cuando se pida; no cobrar cargos no pactados; permitir el pago anticipado sin
+  penalización (ya es la regla del sistema, 6.7); cobranza sin acoso (sección
+  10). El plan de pagos y el recibo de 9.4 están pensados para eso.
+- **Código de Comercio y Código Civil.** Mora solo sobre capital vencido y sin
+  capitalizar intereses (6.11), contrato escrito con las condiciones, y
+  conservación de registros contables (el libro de la sección 5 es la base).
 - **Captar dinero del público** (ahorros, depósitos) es actividad regulada; los
   aportes de socios a una sociedad o cooperativa constituida son otra figura.
   No habilitar ahorro sin autorización.
@@ -989,24 +1124,34 @@ se cumple tras el escenario completo de la prueba 14.
 
 ---
 
-## 15. Decisiones pendientes (con valor por defecto)
+## 15. Decisiones
+
+### 15.1 Tomadas por el dueño
+
+| # | Tema | Decisión |
+|---|---|---|
+| 1 | País y moneda | El Salvador, USD |
+| 2 | Métodos | Francés, alemán y flat, todos habilitados; cada plan de pago elige el suyo |
+| 3 | Frecuencias | Semanal, quincenal (14 días), bimensual (15 y último), mensual, todas habilitadas; cada plan elige la suya |
+| 4 | Mora | Construida pero apagada; se activa cuando el dueño decida. Definida por plan, solo sobre capital vencido, dentro del tope legal, sin cargos fijos, 3 días de gracia por defecto (6.11) |
+| 5 | Abono a capital | Permitido en cualquier momento, sin penalización, 100% al capital; reducir plazo (default) o cuota |
+| 6 | Adelanto/liquidación en flat | Interés solo por los días corridos; nunca interés futuro |
+| 10 | Doble control | Apagado: opera una sola persona; motivo obligatorio y bitácora |
+| 11 | Quién opera | Solo el dueño por ahora; roles e invitaciones quedan en la base para crecer |
+
+### 15.2 Por confirmar (se usa el default mientras tanto)
 
 | # | Pregunta | Default propuesto |
 |---|---|---|
-| 1 | País y moneda | El Salvador, USD |
-| 2 | Métodos a soportar | Francés, alemán y flat |
-| 3 | Frecuencias | Semanal, quincenal (14 días), bimensual (15 y último), mensual |
-| 4 | Mora | Interés moratorio anual sobre capital vencido, 3 días de gracia, sin cargo fijo |
-| 5 | Abono a capital | La persona elige reducir plazo o cuota en cada abono |
-| 6 | Adelanto en préstamos flat | Interés prorrateado (`prorated`) |
+| 5a | Abono con cuotas atrasadas | Primero cubre lo vencido y el resto va a capital |
+| 5b | Interés del período en que se abona | Partido por días: saldo anterior hasta el abono, saldo nuevo después; se cobra en la próxima cuota |
 | 7 | Comisión de apertura | Descontada del desembolso |
 | 8 | Reserva legal al repartir | 0% ahora; 10% (u otro según la ley) al ser cooperativa |
 | 9 | Período de reparto | Anual (año calendario) |
-| 10 | Doble control | Apagado mientras haya un solo admin; umbral $1,000 |
-| 11 | Quién opera | ¿Solo tú o habrá asesores y cajeros? (afecta F0 y F6) |
 | 12 | Vencimientos en fin de semana o feriado | No se mueven en v1 |
 | 13 | Crear organizaciones | Solo por invitación del dueño de Kipo (no autoservicio) |
 | 14 | Nombre del módulo | "Kipo Créditos" |
+| 15 | Segmento BCR de tus préstamos | Consumo (o microcrédito); lo confirma el abogado |
 
 ---
 
@@ -1021,7 +1166,8 @@ se cumple tras el escenario completo de la prueba 14.
 | Acceso con contraseña robada | MFA obligatorio |
 | Pérdida de datos | PITR + respaldo externo + restauración probada |
 | Acoplamiento accidental con Kipo | Esquemas separados, check de fronteras, ensayo de separación |
-| Incumplimiento legal | Tope de tasa configurable, TEA visible, revisión legal antes de operar |
+| Incumplimiento legal | Tasas máximas BCR con vigencia, TEA + mora ≤ tope, mora apagada por defecto, sin cargos fijos, revisión legal antes de operar |
+| Operador único sin respaldo | Dos factores MFA, PITR, respaldo externo, bitácora con motivo obligatorio |
 | Crecimiento del alcance | Fases cerradas con criterios de "listo" |
 
 ### Registro de discrepancias
