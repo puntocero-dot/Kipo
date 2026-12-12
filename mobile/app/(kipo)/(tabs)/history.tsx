@@ -1,16 +1,16 @@
 import { Ionicons } from '@expo/vector-icons';
 import React, { useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
-import { SelectField } from '../../src/components/SelectField';
-import { TabScreenGuard } from '../../src/components/TabScreenGuard';
-import { TransactionRow } from '../../src/components/TransactionRow';
-import { Card, EmptyState, Screen } from '../../src/components/ui';
-import { GROUP_LABELS, GROUP_ORDER, categoryColor } from '../../src/domain/categories';
-import { availableMonths, availableYears, formatDayLabel, monthKey } from '../../src/domain/selectors';
-import { useKipo } from '../../src/domain/store';
-import { confirmAction } from '../../src/lib/confirm';
-import type { Transaction } from '../../src/domain/types';
-import { colors, fonts, radius, spacing } from '../../src/theme';
+import { SelectField } from '../../../src/components/SelectField';
+import { TabScreenGuard } from '../../../src/components/TabScreenGuard';
+import { TransactionRow } from '../../../src/components/TransactionRow';
+import { Card, EmptyState, Screen } from '../../../src/components/ui';
+import { GROUP_LABELS, GROUP_ORDER, categoryColor } from '../../../src/domain/categories';
+import { availableMonths, availableYears, formatDayLabel, monthKey } from '../../../src/domain/selectors';
+import { useKipo } from '../../../src/domain/store';
+import { confirmAction } from '../../../src/lib/confirm';
+import type { Transaction } from '../../../src/domain/types';
+import { colors, fonts, radius, spacing } from '../../../src/theme';
 
 export default function HistoryScreen() {
   const { state, deleteTransaction } = useKipo();

@@ -2,16 +2,16 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
-import { FamilyTrackingIcon } from '../../src/components/icons/FeatureIcons';
-import { WhatsAppLinkCard } from '../../src/components/WhatsAppLinkCard';
-import { TabScreenGuard } from '../../src/components/TabScreenGuard';
-import { Card, Screen, SectionTitle } from '../../src/components/ui';
-import { useAuth } from '../../src/domain/authStore';
-import { useIsAppOwner } from '../../src/domain/ownerStore';
-import { useKipo } from '../../src/domain/store';
-import { confirmAction, notify } from '../../src/lib/confirm';
-import { isSupabaseConfigured } from '../../src/lib/supabase';
-import { colors, fonts, radius, spacing } from '../../src/theme';
+import { FamilyTrackingIcon } from '../../../src/components/icons/FeatureIcons';
+import { WhatsAppLinkCard } from '../../../src/components/WhatsAppLinkCard';
+import { TabScreenGuard } from '../../../src/components/TabScreenGuard';
+import { Card, Screen, SectionTitle } from '../../../src/components/ui';
+import { useAuth } from '../../../src/domain/authStore';
+import { useIsAppOwner } from '../../../src/domain/ownerStore';
+import { useKipo } from '../../../src/domain/store';
+import { confirmAction, notify } from '../../../src/lib/confirm';
+import { isSupabaseConfigured } from '../../../src/lib/supabase';
+import { colors, fonts, radius, spacing } from '../../../src/theme';
 
 function MenuRow({
   icon,
@@ -75,6 +75,14 @@ export default function MoreScreen() {
           description="Miembros, moneda, código de invitación"
           onPress={() => router.push('/family')}
         />
+        {isSupabaseConfigured && (
+          <MenuRow
+            icon="cash-outline"
+            label="Kipo Créditos"
+            description="Préstamos, cobros y capital de socios"
+            onPress={() => router.push('/creditos')}
+          />
+        )}
         {isAppOwner && (
           <MenuRow
             icon="color-wand-outline"

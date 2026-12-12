@@ -3,16 +3,16 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter } from 'expo-router';
 import React, { useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { BudgetBarRow } from '../../src/components/BudgetBarRow';
-import { DonutChart } from '../../src/components/DonutChart';
-import { MonthlyTrendChart } from '../../src/components/MonthlyTrendChart';
-import { SelectField } from '../../src/components/SelectField';
-import { TabScreenGuard } from '../../src/components/TabScreenGuard';
-import { TransactionRow } from '../../src/components/TransactionRow';
-import { Card, EmptyState, Screen, SectionTitle } from '../../src/components/ui';
-import { useAccentColor } from '../../src/domain/accentStore';
-import { useAuth } from '../../src/domain/authStore';
-import { isSupabaseConfigured } from '../../src/lib/supabase';
+import { BudgetBarRow } from '../../../src/components/BudgetBarRow';
+import { DonutChart } from '../../../src/components/DonutChart';
+import { MonthlyTrendChart } from '../../../src/components/MonthlyTrendChart';
+import { SelectField } from '../../../src/components/SelectField';
+import { TabScreenGuard } from '../../../src/components/TabScreenGuard';
+import { TransactionRow } from '../../../src/components/TransactionRow';
+import { Card, EmptyState, Screen, SectionTitle } from '../../../src/components/ui';
+import { useAccentColor } from '../../../src/domain/accentStore';
+import { useAuth } from '../../../src/domain/authStore';
+import { isSupabaseConfigured } from '../../../src/lib/supabase';
 import {
   availableMonths,
   availableYears,
@@ -23,9 +23,9 @@ import {
   computeUpcomingReminders,
   daysUntil,
   monthKey,
-} from '../../src/domain/selectors';
-import { useKipo } from '../../src/domain/store';
-import { colors, fonts, radius, shadow, spacing } from '../../src/theme';
+} from '../../../src/domain/selectors';
+import { useKipo } from '../../../src/domain/store';
+import { colors, fonts, radius, shadow, spacing } from '../../../src/theme';
 
 const MONTH_NAMES = [
   'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre',

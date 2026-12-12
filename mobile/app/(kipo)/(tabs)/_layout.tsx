@@ -4,10 +4,10 @@ import { Tabs } from 'expo-router';
 import React from 'react';
 import { View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ChatBubble } from '../../src/components/ChatBubble';
-import { FamilyTreeIcon } from '../../src/components/icons/FeatureIcons';
-import { useAccentColor } from '../../src/domain/accentStore';
-import { colors, fonts, glass } from '../../src/theme';
+import { ChatBubble } from '../../../src/components/ChatBubble';
+import { FamilyTreeIcon } from '../../../src/components/icons/FeatureIcons';
+import { useAccentColor } from '../../../src/domain/accentStore';
+import { colors, fonts, glass } from '../../../src/theme';
 
 function TabIcon({ name, focused, accent }: { name: keyof typeof Ionicons.glyphMap; focused: boolean; accent: string }) {
   return <Ionicons name={name} size={22} color={focused ? accent : colors.muted} />;

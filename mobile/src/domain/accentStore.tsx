@@ -5,6 +5,8 @@
 // store (ya disponible en ambos modos, local y Supabase, sin depender de
 // AuthProvider) y los 4 puntos de contacto elegidos lo aplican como override
 // de estilo inline sobre el objeto `colors` estático.
+import React from 'react';
+import { AccentColorProvider } from '../ui/accent';
 import { colors } from '../theme';
 import { useKipo } from './store';
 
@@ -16,4 +18,11 @@ export const ACCENT_SWATCHES = ['#3ECF8E', '#3987E5', '#E3AE55', '#E85D4A', '#9B
 export function useAccentColor(): string {
   const { state, currentUserId } = useKipo();
   return state.members.find((m) => m.id === currentUserId)?.accentColor || colors.primary;
+}
+
+// Publica el acento de la persona actual para los componentes compartidos de
+// src/ui (que no pueden leer el store de Kipo). Se monta dentro del store.
+export function KipoAccentProvider({ children }: { children: React.ReactNode }) {
+  const accent = useAccentColor();
+  return <AccentColorProvider color={accent}>{children}</AccentColorProvider>;
 }

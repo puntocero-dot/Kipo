@@ -1176,3 +1176,76 @@ que se decidan (se necesitan en F4, no antes).
 ### Registro de discrepancias
 
 _(Quien implemente anota aquí lo que el plan no previó y cómo se resolvió.)_
+
+**F0 (implementada).** Migraciones `0028_lending_foundation.sql` y
+`0029_lending_api_organizations.sql`; pruebas en `supabase/tests/lending/`.
+
+1. **Código de error.** Un SQLSTATE no puede tener 6 caracteres, así que
+   `LND###` va al inicio del mensaje (`'LND003: …'`, además en `hint`), con
+   SQLSTATE `P0001`. La app lo extrae con una expresión regular
+   (`mobile/src/lending/api/errors.ts`). Códigos usados: LND002 sesión, 003
+   permiso, 004 MFA, 005 idempotencia, 006 datos inválidos, 007 organización no
+   disponible, 008 invitación, 009 regla de miembros, 012 solo anexado, 013
+   límite de organizaciones; LND001/010/011 quedan reservados para F1–F2.
+2. **Permiso de ejecución en `lending`.** El plan dice "execute solo en las RPC
+   de `lending_api`", pero las políticas RLS se evalúan con los permisos de quien
+   consulta, así que `authenticated` también ejecuta `lending.my_org_ids()` y
+   `lending.has_role(uuid, text[])` (solo lectura; `lending` no está expuesto).
+   Una prueba pgTAP fija que sean exactamente esas dos.
+3. **`create_organization`.** Recibe `p_idempotency_key` (el plan no lo listaba) y
+   un `p_display_name` opcional. Como la organización aún no existe, su
+   idempotencia se guarda en `organizations.creation_key` (único por creador) y
+   no en `lending.idempotency`. **Siempre exige aal2** (no hay `settings` que
+   consultar todavía), por lo que la app obliga a enrolar MFA antes de crear.
+4. **Creación de organizaciones (decisión pendiente, 15.2 #13).** El default del
+   plan es "solo por invitación del dueño de Kipo"; el pedido de F0 incluía
+   "crear organización" en pantalla. Como freno de abuso, cada persona puede
+   crear **máximo 3** organizaciones (LND013). **Resuelto en
+   `0030_lending_org_creators.sql`:** solo quien está en `lending.org_creators`
+   puede crear organizaciones (LND014); el dueño se agrega a mano una vez en el
+   SQL Editor. El tope de 3 queda como segundo freno.
+5. **MFA con respaldo.** La pantalla exige **2 factores TOTP verificados y sesión
+   aal2** antes de habilitar "Crear organización" (la RPC solo exige aal2).
+6. **`pgcrypto`.** No hace falta en F0 (`gen_random_uuid()` es nativo; los códigos
+   de invitación salen de un uuid). Se usará `sha256()` nativo en F1.
+7. **Vistas adicionales de F0.** `v_my_organizations`, `v_members`,
+   `v_invitations` y `v_audit_log` (las dos últimas filtradas por RLS a
+   owner/admin y owner/admin/auditor). Las seis RPC de "Organización" existen
+   (`accept_invitation` y demás sin pantalla, como se decidió).
+8. **Bitácora.** El trigger genérico se adjunta a las 6 tablas de F0 (incluidos
+   `counters` e `idempotency`) y omite `code` (invitaciones) y `result`
+   (idempotencia) para no dejar secretos en la bitácora.
+9. **Settings.** Claves de seguridad (`require_mfa`, `dual_control`,
+   `dual_control_threshold`) solo las cambia el owner; `late_interest_*` no se
+   cambian por `update_organization_settings` (irán por `set_late_interest`, F4);
+   `dual_control_threshold` se guarda como texto (monto). `dual_control = true`
+   exige ≥ 2 owner/admin activos (LND009).
+10. **FK a `auth.users`.** `members.auth_user_id` es `on delete restrict`: borrar
+    de Supabase Auth a alguien que es miembro falla a propósito (hay que
+    suspenderlo). `created_by` de organizaciones es `set null`.
+11. **Plan de cuentas.** `create_organization` deja un `TODO F2` donde sembrar las
+    cuentas; en F0 solo siembra los 4 contadores.
+12. **`service_role`.** No recibe grants sobre `lending` en F0 (lo necesitará el
+    cron de F6; se concede en esa migración).
+13. **Frontend: `src/ui` no puede importar `domain/accentStore`.** `ui.tsx`
+    usaba `useAccentColor()` (que lee el store de Kipo). Se movió a un Context
+    en `src/ui/accent.tsx` (default: color de marca) y Kipo lo alimenta con
+    `KipoAccentProvider` (en `src/domain/accentStore.tsx`).
+14. **Rutas.** Las rutas de Kipo pasaron a `app/(kipo)/` (los grupos no cambian
+    las URLs). La sesión vive en un `SessionProvider` en el layout raíz;
+    `AuthProvider` (membresías de familia) se monta solo en `app/(kipo)/_layout`.
+    Efecto menor: las membresías se recargan al cambiar de usuario, no en cada
+    renovación de token. `AuthScreen` ahora usa `useSession()` y `app/creditos/`
+    la reutiliza para el login (se considera "pegamento de rutas", no módulo).
+15. **Chequeo de fronteras.** Además de lending→{platform,ui}, impone:
+    platform/ui no importan nada más, y Kipo (src y app, salvo `app/creditos`) no
+    importa `src/lending`. `app/creditos/**` puede importar de todos.
+16. **Entrada en "Más".** Se muestra siempre que Supabase esté configurado (no solo
+    a miembros), porque desde ahí también se crea la primera organización.
+17. **CI.** El repo no versiona `supabase/config.toml`; el workflow ejecuta
+    `supabase init` y levanta la pila local (aplica TODAS las migraciones
+    `0001`–`0029`, lo cual no se ha podido ejercitar fuera de GitHub Actions).
+    Localmente las pruebas se validaron contra PostgreSQL 16 + pgTAP con un stub
+    de `auth` (ver informe de F0).
+18. Errata del plan: el bullet de F0 repite `organizations` dos veces.
+

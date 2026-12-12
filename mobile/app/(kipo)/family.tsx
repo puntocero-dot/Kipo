@@ -1,15 +1,15 @@
 import { Ionicons } from '@expo/vector-icons';
 import React, { useState } from 'react';
 import { Image, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import { Card, PrimaryButton, Screen, SectionTitle } from '../src/components/ui';
-import { ACCENT_SWATCHES, useAccentColor } from '../src/domain/accentStore';
-import { useAuth } from '../src/domain/authStore';
-import { useKipo } from '../src/domain/store';
-import { confirmAction, notify } from '../src/lib/confirm';
-import { pickAndUploadImage } from '../src/lib/imageUpload';
-import { shareInvite } from '../src/lib/inviteLink';
-import { isSupabaseConfigured } from '../src/lib/supabase';
-import { colors, fonts, radius, spacing } from '../src/theme';
+import { Card, PrimaryButton, Screen, SectionTitle } from '../../src/components/ui';
+import { ACCENT_SWATCHES, useAccentColor } from '../../src/domain/accentStore';
+import { useAuth } from '../../src/domain/authStore';
+import { useKipo } from '../../src/domain/store';
+import { confirmAction, notify } from '../../src/lib/confirm';
+import { pickAndUploadImage } from '../../src/lib/imageUpload';
+import { shareInvite } from '../../src/lib/inviteLink';
+import { isSupabaseConfigured } from '../../src/lib/supabase';
+import { colors, fonts, radius, spacing } from '../../src/theme';
 
 const ROLE_LABEL: Record<string, string> = { admin: 'Administrador', member: 'Miembro', child: 'Hijo/a' };
 

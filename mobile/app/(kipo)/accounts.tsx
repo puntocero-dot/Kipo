@@ -1,11 +1,11 @@
 import { Ionicons } from '@expo/vector-icons';
 import React, { useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import { Card, EmptyState, PrimaryButton, Screen, SectionTitle } from '../src/components/ui';
-import { useKipo } from '../src/domain/store';
-import { notify } from '../src/lib/confirm';
-import type { Account, AccountType } from '../src/domain/types';
-import { colors, fonts, radius, spacing } from '../src/theme';
+import { Card, EmptyState, PrimaryButton, Screen, SectionTitle } from '../../src/components/ui';
+import { useKipo } from '../../src/domain/store';
+import { notify } from '../../src/lib/confirm';
+import type { Account, AccountType } from '../../src/domain/types';
+import { colors, fonts, radius, spacing } from '../../src/theme';
 
 const ACCOUNT_TYPE_LABEL: Record<AccountType, string> = {
   efectivo: 'Efectivo',

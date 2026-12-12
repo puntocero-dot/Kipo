@@ -1,14 +1,14 @@
 import { Ionicons } from '@expo/vector-icons';
 import React, { useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import { CategoryPickerModal } from '../src/components/CategoryPickerModal';
-import { Card, EmptyState, PrimaryButton, Screen, SectionTitle } from '../src/components/ui';
-import { findCategory } from '../src/domain/categories';
-import { daysUntil, formatDayLabel } from '../src/domain/selectors';
-import { useKipo } from '../src/domain/store';
-import { confirmAction, notify } from '../src/lib/confirm';
-import type { Reminder } from '../src/domain/types';
-import { colors, fonts, radius, spacing } from '../src/theme';
+import { CategoryPickerModal } from '../../src/components/CategoryPickerModal';
+import { Card, EmptyState, PrimaryButton, Screen, SectionTitle } from '../../src/components/ui';
+import { findCategory } from '../../src/domain/categories';
+import { daysUntil, formatDayLabel } from '../../src/domain/selectors';
+import { useKipo } from '../../src/domain/store';
+import { confirmAction, notify } from '../../src/lib/confirm';
+import type { Reminder } from '../../src/domain/types';
+import { colors, fonts, radius, spacing } from '../../src/theme';
 
 const RECURRENCE_OPTIONS: { label: string; value: Reminder['recurrence'] }[] = [
   { label: 'Semanal', value: 'semanal' },

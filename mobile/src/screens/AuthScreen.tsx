@@ -16,7 +16,7 @@ import {
 import { LoginBackdrop } from '../components/LoginBackdrop';
 import { SeedGrowthIntro } from '../components/SeedGrowthIntro';
 import { TermsModal } from '../components/TermsModal';
-import { useAuth } from '../domain/authStore';
+import { useSession } from '../platform/session';
 import { colors, fonts, radius, spacing } from '../theme';
 
 interface PasswordRule {
@@ -36,7 +36,7 @@ const PASSWORD_RULES: PasswordRule[] = [
 ];
 
 export function AuthScreen() {
-  const { signIn, signUp } = useAuth();
+  const { signIn, signUp } = useSession();
   const [introDone, setIntroDone] = useState(false);
   const [mode, setMode] = useState<'sign-in' | 'sign-up'>('sign-in');
   const [email, setEmail] = useState('');

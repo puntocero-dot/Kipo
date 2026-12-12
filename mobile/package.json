@@ -37,7 +37,9 @@
     "start": "expo start",
     "android": "expo start --android",
     "ios": "expo start --ios",
-    "web": "expo start --web"
+    "web": "expo start --web",
+    "check": "tsc --noEmit && node scripts/check-boundaries.mjs",
+    "check:boundaries": "node scripts/check-boundaries.mjs"
   },
   "private": true
 }

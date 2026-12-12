@@ -1,14 +1,14 @@
 import { Ionicons } from '@expo/vector-icons';
 import React, { useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import { BudgetBarRow } from '../src/components/BudgetBarRow';
-import { CategoryPickerModal } from '../src/components/CategoryPickerModal';
-import { Card, EmptyState, PrimaryButton, Screen, SecondaryButton, SectionTitle } from '../src/components/ui';
-import { GROUP_LABELS } from '../src/domain/categories';
-import { computeBudgetUsage } from '../src/domain/selectors';
-import { useKipo } from '../src/domain/store';
-import { notify } from '../src/lib/confirm';
-import { colors, fonts, radius, spacing } from '../src/theme';
+import { BudgetBarRow } from '../../src/components/BudgetBarRow';
+import { CategoryPickerModal } from '../../src/components/CategoryPickerModal';
+import { Card, EmptyState, PrimaryButton, Screen, SecondaryButton, SectionTitle } from '../../src/components/ui';
+import { GROUP_LABELS } from '../../src/domain/categories';
+import { computeBudgetUsage } from '../../src/domain/selectors';
+import { useKipo } from '../../src/domain/store';
+import { notify } from '../../src/lib/confirm';
+import { colors, fonts, radius, spacing } from '../../src/theme';
 
 export default function BudgetsScreen() {
   const { state, addBudget, updateBudget, removeBudget } = useKipo();

@@ -1,13 +1,13 @@
 import { Ionicons } from '@expo/vector-icons';
 import React, { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import { LoginBackdrop } from '../src/components/LoginBackdrop';
-import { SeedGrowthIntro } from '../src/components/SeedGrowthIntro';
-import { Card, PrimaryButton, Screen, SectionTitle } from '../src/components/ui';
-import { pickAndUploadImage } from '../src/lib/imageUpload';
-import { notify } from '../src/lib/confirm';
-import { isSupabaseConfigured, supabase } from '../src/lib/supabase';
-import { colors, fonts, radius, spacing } from '../src/theme';
+import { LoginBackdrop } from '../../src/components/LoginBackdrop';
+import { SeedGrowthIntro } from '../../src/components/SeedGrowthIntro';
+import { Card, PrimaryButton, Screen, SectionTitle } from '../../src/components/ui';
+import { pickAndUploadImage } from '../../src/lib/imageUpload';
+import { notify } from '../../src/lib/confirm';
+import { isSupabaseConfigured, supabase } from '../../src/lib/supabase';
+import { colors, fonts, radius, spacing } from '../../src/theme';
 
 // Debe coincidir con el default de LoginBackdrop.tsx — este es el fallback
 // que ve un admin que nunca guardó un degradado propio.

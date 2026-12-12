@@ -1,0 +1,53 @@
+name: lending-db
+
+# Pruebas pgTAP del módulo Kipo Créditos (esquemas `lending` y `lending_api`).
+# Levanta Supabase local con la CLI, aplica TODAS las migraciones de
+# supabase/migrations/ y corre supabase/tests/lending/*.test.sql.
+# Ver docs/creditos/PLAN.md, secciones 12.1 y 13 (F0).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'supabase/migrations/**'
+      - 'supabase/tests/**'
+      - 'database/lending_schema.sql'
+      - '.github/workflows/lending-db.yml'
+  pull_request:
+    paths:
+      - 'supabase/migrations/**'
+      - 'supabase/tests/**'
+      - 'database/lending_schema.sql'
+      - '.github/workflows/lending-db.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  pgtap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Inicializar configuración local de Supabase
+        # El repo no versiona supabase/config.toml; la CLI lo genera aquí
+        # (no toca migraciones ni tests existentes).
+        run: |
+          if [ ! -f supabase/config.toml ]; then
+            supabase init --force
+          fi
+
+      - name: Levantar Supabase local (aplica supabase/migrations)
+        run: supabase start -x studio,imgproxy,mailpit,realtime,edge-runtime,logflare,vector,supavisor
+
+      - name: Pruebas pgTAP de lending
+        run: supabase test db supabase/tests/lending
+
+      - name: Detener Supabase
+        if: always()
+        run: supabase stop --no-backup

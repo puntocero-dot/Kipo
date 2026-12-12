@@ -5,7 +5,7 @@ description: Scaffolds la siguiente migración SQL numerada para Kipo con el for
 
 # /migrate — scaffolding de migraciones para Kipo
 
-Las migraciones viven en `supabase/migrations/NNNN_descripcion_corta.sql`, numeradas secuencialmente sin huecos (`0001_init.sql` … `0024_private_rls_helpers.sql` al momento de escribir esto). Nunca se editan una vez creadas y fusionadas — un hook de este mismo proyecto bloquea `Edit` sobre archivos existentes en `supabase/migrations/*.sql` precisamente por esto. Un cambio posterior siempre es una migración nueva.
+Las migraciones viven en `supabase/migrations/NNNN_descripcion_corta.sql`, numeradas secuencialmente sin huecos (`0001_init.sql` … `0029_lending_api_organizations.sql` al momento de escribir esto). Nunca se editan una vez creadas y fusionadas — un hook de este mismo proyecto bloquea `Edit` sobre archivos existentes en `supabase/migrations/*.sql` precisamente por esto. Un cambio posterior siempre es una migración nueva.
 
 `database/schema.sql` (no `supabase/`) es la foto acumulada del esquema completo — son dos directorios con propósitos distintos, no un duplicado: `supabase/migrations/` son los pasos incrementales estilo Supabase CLI, `database/schema.sql` es la referencia legible de a dónde llegan todos esos pasos sumados. No los confundas ni los fusiones.
 
@@ -25,4 +25,6 @@ Las migraciones viven en `supabase/migrations/NNNN_descripcion_corta.sql`, numer
 
 5. **Recuerda el paso manual.** Las migraciones no se auto-aplican — no hay CI/CD que las corra contra el proyecto Supabase real. Al terminar, dile al usuario explícitamente qué migración(es) nueva(s) debe aplicar a mano en el SQL Editor del dashboard de Supabase, en orden si son varias.
 
-6. Si la migración toca RLS o roles, considera invocar el subagente `supabase-rls-reviewer` antes de darla por terminada.
+6. **Migraciones de Kipo Créditos (`*_lending_*`).** El módulo de créditos vive en los esquemas `lending` y `lending_api` (ver `docs/creditos/PLAN.md`, sección 3.1). Sus migraciones se llaman `NNNN_lending_<tema>.sql`, solo tocan `lending`, `lending_api` y su bucket de Storage (`lending-kyc`), y **no** referencian `public.*` ni tablas de Kipo (el único punto de contacto es `auth.users`). En lugar de `database/schema.sql`, sincronizan **`database/lending_schema.sql`** (la foto del módulo; `schema.sql` de Kipo no se toca). Además: toda RPC nueva es `security definer` con `set search_path = ''`, recibe llave de idempotencia si escribe, y lleva `grant execute` solo a `authenticated`; toda tabla nueva lleva RLS, `revoke` de todo a `anon`/`authenticated` y solo `select` a `authenticated`; agrega pruebas pgTAP en `supabase/tests/lending/`. Si la migración agrega objetos a `lending_api`, recuerda al usuario que ese esquema debe estar en "Exposed schemas" (Supabase → Settings → API).
+
+7. Si la migración toca RLS o roles, considera invocar el subagente `supabase-rls-reviewer` antes de darla por terminada.
