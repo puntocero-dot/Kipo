@@ -113,8 +113,19 @@ select tests.login('d0000000-0000-0000-0000-00000000000e');
 select is((select count(*)::int from storage.objects where bucket_id = 'lending-kyc'), 0, 'el auditor no ve los archivos KYC');
 select tests.login('d0000000-0000-0000-0000-00000000000f');
 select is((select count(*)::int from storage.objects where bucket_id = 'lending-kyc'), 0, 'el dueño de B no ve archivos de A');
+-- En Supabase real `anon` tiene SELECT sobre storage.objects y RLS filtra las
+-- filas; en el stub local no tiene el permiso. Lo que importa en ambos casos:
+-- anon no ve ningún archivo de lending-kyc.
+select tests.logout();
+create function tests.anon_kyc_count() returns int language plpgsql as $$
+begin
+  return (select count(*)::int from storage.objects where bucket_id = 'lending-kyc');
+exception when insufficient_privilege then
+  return 0;
+end $$;
+grant execute on function tests.anon_kyc_count() to anon;
 select tests.anon();
-select throws_ok($$select count(*) from storage.objects where bucket_id = 'lending-kyc'$$, '42501', null, 'anon no lee objetos');
+select is(tests.anon_kyc_count(), 0, 'anon no ve ningún archivo de lending-kyc');
 
 -- ---------------------------------------------------------------- sin sobrescribir ni borrar desde la API
 select tests.login('d0000000-0000-0000-0000-00000000000c');
