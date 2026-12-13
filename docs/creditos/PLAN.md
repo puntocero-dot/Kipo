@@ -1335,3 +1335,65 @@ Migraciones `0031`–`0035`; pgTAP 40/50/60/70 (+ `00_foundation` ajustado).
     candado asesor por organización y falla con LND001. pgTAP solo verifica el
     candado vía `pg_locks`. 0036 y 0037 se reescribieron con Write (hook sobre
     `Edit`). El workflow `lending-db.yml` no cambió y toma las pruebas nuevas.
+
+#### F3 (implementada)
+
+42. **Código nuevo `LND016`** (doble control: debe decidir otra persona distinta de
+    quien solicitó). Se agrega a `LND_MESSAGES` en la app. `LND010` ahora también
+    se lanza por préstamo (ver 47).
+43. **Rechazar = cancelar con tipo.** No existe el estado `rejected`: `reject_loan`
+    deja el préstamo `cancelled` con `cancel_kind = 'rejected'` y el motivo en
+    `closed_reason` (obligatorio en ambos casos). Un préstamo aprobado no se
+    rechaza, se cancela. El asesor solo cancela sus propios borradores o
+    préstamos en revisión.
+44. **"Crear y aprobar".** `approve_loan` acepta un préstamo en borrador y lo envía
+    implícitamente (dos `UPDATE`, así la guarda de transiciones sigue estricta:
+    draft → pending_approval → approved). La pantalla hace `create_loan` +
+    `approve_loan` (dos eventos de bitácora; si la aprobación falla queda el
+    borrador).
+45. **Doble control en el desembolso.** Apagado: quien creó puede aprobar y queda
+    `self_approved = true`; un desembolso desde `dual_control_threshold` exige
+    motivo y se registra auto-aprobado. Encendido: aprobar exige otra persona
+    (LND016) y un desembolso desde el umbral crea una solicitud en `approvals`
+    (`approval_requested`); otra persona la decide con `decide_approval` (solo
+    acción `disburse` en F3) y luego se vuelve a llamar a `disburse_loan`.
+    Cancelar el préstamo rechaza su solicitud pendiente.
+46. **Comisiones `financed` / `upfront`.** El plan no define su asiento: se
+    rechazan con LND006 en `create_loan` y en el desembolso (si la comisión es
+    mayor que 0). Solo `deducted` (asiento 1200 / 1100 / 4200) o comisión 0.
+    Los planes con esos modos se pueden seguir guardando.
+47. **Tope legal por préstamo.** La TEA flat no es monótona (p. ej. flat semanal al
+    36 %, 12 semanas de $18: TEA 91.4 % aunque el muestreo del plan dio 90.8 %),
+    así que `create_loan` revisa TEA y TEA + mora contra el tope vigente a la fecha
+    de creación y lo copia (`legal_cap_id/rate/on`); `disburse_loan` lo vuelve a
+    revisar a la fecha del desembolso. `legal_cap_id` no tiene llave foránea:
+    con FK, `TRUNCATE legal_rate_caps` fallaba con 0A000 en lugar de LND012.
+48. **Fechas del desembolso.** No futura, dentro del último año, posterior a
+    `closed_through` (LND011), y la primera cuota debe ser posterior (se rechaza,
+    no se corre la fecha). `loans.grace_days` guarda el valor resuelto (plan u
+    organización).
+49. **Calendario y posición.** El calendario guardado sale de las mismas funciones
+    que `preview_schedule` (probado igual al centavo, francés / alemán / flat).
+    `loan_position` y `v_loans` duplican la lógica (una vista `security_invoker`
+    no puede llamar funciones revocadas); `installment_balances` es el único
+    punto que F4 cambia (hoy lo pagado es 0, TODO F4: `payment_allocations`).
+    **Ojo F4:** `v_loans` hoy suma `principal_due` sin pasar por
+    `installment_balances`; F4 debe redefinir `v_loans` para restar lo pagado
+    (y probar que su saldo = `loan_position`), o el listado mostrará saldos viejos.
+    `penalty_due = 0` (TODO F4, 6.11); la cláusula de mora se informa en
+    `late_clause`. Las cuotas reemplazadas (`superseded`) solo cambian con la marca
+    de transacción `lending.reschedule = 'on'` y nunca vuelven a vigentes.
+50. **Otras decisiones.** `co_signer` solo admite name / phone / relationship /
+    address. Se agregaron índices únicos `(org_id, id)` en `clients` y
+    `loan_plans` para las llaves compuestas, y la FK `journal_lines → loans`
+    pendiente de F2. La bitácora genérica registra una fila por cuota.
+51. **RPC adicionales:** `preview_disbursement` (solo lectura, mismo cálculo que el
+    desembolso), `decide_approval`, `portfolio_summary` (la app no suma dinero) y
+    la vista `v_approvals` (owner/admin/auditor). Los totales del contrato impreso
+    salen de `preview_schedule` con los términos guardados.
+52. **Pruebas.** `60_caps_plans` se modificó: el bloque que simulaba la tabla
+    `loans` ahora crea un préstamo real y verifica la guarda del plan con
+    préstamos. Nuevos: `100_loans` y `110_disbursement`. Concurrencia comprobada a
+    mano con dos sesiones (la segunda espera el candado y falla con LND001).
+    `CashScreen` etiquetaba desembolsos como `loan_disbursement`; el origen real es
+    `disbursement` (corregido). El workflow `lending-db.yml` no cambió.

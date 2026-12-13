@@ -426,3 +426,217 @@ export interface CashPosition {
   outflows: string;
   by_source: { source_type: string; inflows: string; outflows: string }[];
 }
+
+
+// ---------------------------------------------------------------------------
+// F3: préstamos, calendario y desembolso. Montos y tasas siempre como texto.
+// ---------------------------------------------------------------------------
+export type LoanStatus = 'draft' | 'pending_approval' | 'approved' | 'active' | 'paid_off' | 'written_off' | 'cancelled';
+
+export const LOAN_STATUS_LABELS: Record<LoanStatus, string> = {
+  draft: 'Borrador',
+  pending_approval: 'En revisión',
+  approved: 'Aprobado',
+  active: 'Activo',
+  paid_off: 'Pagado',
+  written_off: 'Castigado',
+  cancelled: 'Cancelado',
+};
+
+// Crear / enviar a revisión: owner, admin y asesor. Aprobar, rechazar y desembolsar: owner y admin.
+export const LOAN_CREATE_ROLES: OrgRole[] = ['owner', 'admin', 'officer'];
+export const LOAN_DECIDE_ROLES: OrgRole[] = ['owner', 'admin'];
+
+// Fila de lending_api.v_loans
+export interface LoanSummary {
+  id: string;
+  org_id: string;
+  code: string;
+  client_id: string;
+  client_code: string;
+  client_name: string;
+  plan_id: string;
+  plan_name: string | null;
+  principal: string;
+  method: PlanMethod;
+  frequency: PlanFrequency;
+  annual_rate: string;
+  term_count: number;
+  first_due_date: string;
+  origination_fee: string;
+  origination_fee_mode: FeeMode;
+  effective_annual_rate: string;
+  segment: Segment;
+  legal_cap_rate: string;
+  late_interest_annual: string;
+  grace_days: number;
+  status: LoanStatus;
+  cancel_kind: 'rejected' | 'cancelled' | null;
+  disbursed_on: string | null;
+  created_at: string;
+  created_by_name: string | null;
+  principal_outstanding: string;
+  installments_overdue: number;
+  days_past_due: number;
+  next_due_date: string | null;
+  next_amount: string | null;
+}
+
+// Fila de lending_api.v_loan_detail
+export interface LoanDetail extends Omit<LoanSummary, 'principal_outstanding' | 'installments_overdue' | 'days_past_due' | 'next_due_date' | 'next_amount'> {
+  client_doc_type: string | null;
+  client_doc_masked: string | null;
+  client_phone: string | null;
+  origination_fee_pct: string;
+  legal_cap_on: string;
+  closed_reason: string | null;
+  purpose: string | null;
+  collateral: string | null;
+  co_signer: { name?: string; phone?: string; relationship?: string; address?: string } | null;
+  submitted_by_name: string | null;
+  submitted_at: string | null;
+  approved_by_name: string | null;
+  approved_at: string | null;
+  approval_reason: string | null;
+  self_approved: boolean;
+  cancelled_by_name: string | null;
+  cancelled_at: string | null;
+  disbursed_by_name: string | null;
+  disbursement_method: string | null;
+  disbursement_reference: string | null;
+  disbursement_entry_number: number | null;
+  pending_approval_id: string | null;
+  disbursement_approved: boolean;
+  currency: string;
+}
+
+export type InstallmentStatus = 'scheduled' | 'pending' | 'due_soon' | 'overdue' | 'paid' | 'superseded';
+
+export const INSTALLMENT_STATUS_LABELS: Record<InstallmentStatus, string> = {
+  scheduled: 'Programada',
+  pending: 'Pendiente',
+  due_soon: 'Vence pronto',
+  overdue: 'Atrasada',
+  paid: 'Pagada',
+  superseded: 'Reemplazada',
+};
+
+// Fila de lending_api.v_installments
+export interface LoanInstallment {
+  id: string;
+  loan_id: string;
+  number: number;
+  due_date: string;
+  principal_due: string;
+  interest_due: string;
+  fee_due: string;
+  total_due: string;
+  principal_paid: string;
+  interest_paid: string;
+  fee_paid: string;
+  balance_due: string;
+  superseded: boolean;
+  status: InstallmentStatus;
+  days_past_due: number;
+}
+
+// Respuesta de lending_api.loan_position
+export interface LoanPosition {
+  loan_id: string;
+  code: string;
+  status: LoanStatus;
+  as_of: string;
+  principal_outstanding: string;
+  interest_due_unpaid: string;
+  fees_due_unpaid: string;
+  penalty_due: string;
+  installments_overdue: number;
+  overdue_total: string;
+  days_past_due: number;
+  next_installment: {
+    number: number;
+    due_date: string;
+    amount: string;
+    overdue: boolean;
+    days_until_due: number;
+  } | null;
+  accrued_interest_current_period: string;
+  payoff_amount: string;
+  late_clause: { late_interest_annual: string; grace_days: number; in_contract: boolean; org_switch_on: boolean; charged: boolean };
+}
+
+export type DisbursementMethod = 'cash' | 'transfer' | 'deposit' | 'other';
+export const DISBURSEMENT_METHOD_LABELS: Record<DisbursementMethod, string> = {
+  cash: 'Efectivo',
+  transfer: 'Transferencia',
+  deposit: 'Depósito',
+  other: 'Otro',
+};
+
+// Respuesta de lending_api.preview_disbursement
+export interface DisbursementPreview {
+  ok: boolean;
+  problem_code: string | null;
+  problem: string | null;
+  loan_id: string;
+  code: string;
+  disbursed_on: string;
+  principal: string;
+  fee: string;
+  cash_out: string;
+  cash_before: string;
+  cash_after: string;
+  first_due_date: string;
+  client_name: string;
+  lines: { account: string; name: string; debit: string; credit: string }[];
+  dual_control: boolean;
+  threshold: string;
+  above_threshold: boolean;
+  requires_reason: boolean;
+  requires_approval: boolean;
+  approval_id: string | null;
+  approval_status: 'pending' | 'approved' | null;
+}
+
+export interface DisbursementResult {
+  loan_id: string;
+  code: string;
+  disbursed: boolean;
+  status: 'active' | 'approval_requested' | 'approval_pending';
+  approval_id?: string;
+  replayed: boolean;
+  entry_number?: number;
+  cash_balance?: string;
+}
+
+// Respuesta de lending_api.portfolio_summary
+export interface PortfolioSummary {
+  active_loans: number;
+  principal_outstanding: string;
+  loans_in_arrears: number;
+  drafts: number;
+  pending_approval: number;
+  awaiting_disbursement: number;
+}
+
+// Fila de lending_api.v_audit_log (solo owner / admin / auditor)
+export interface AuditEntry {
+  id: string;
+  actor: string | null;
+  action: string;
+  entity: string;
+  entity_id: string | null;
+  after: Record<string, unknown> | null;
+  at: string;
+}
+
+export const LOAN_AUDIT_LABELS: Record<string, string> = {
+  create_loan: 'Préstamo creado',
+  submit_loan: 'Enviado a revisión',
+  approve_loan: 'Aprobado',
+  reject_loan: 'Rechazado',
+  cancel_loan: 'Cancelado',
+  disburse_loan: 'Desembolsado',
+  request_disbursement_approval: 'Aprobación de desembolso solicitada',
+  decide_approval: 'Aprobación de desembolso decidida',
+};

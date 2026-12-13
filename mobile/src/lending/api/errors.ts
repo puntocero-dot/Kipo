@@ -16,6 +16,7 @@ export const LND_MESSAGES: Record<string, string> = {
   LND011: 'La fecha cae en un período ya cerrado.',
   LND012: 'Este registro es de solo anexado: no se edita ni se borra.',
   LND013: 'Alcanzaste el máximo de organizaciones que puedes crear.',
+  LND016: 'Con doble control activo, esto lo debe decidir otra persona distinta de quien lo solicitó.',
   LND015: 'El asiento contable no cuadra (débitos distintos de créditos).',
   LND014: 'Tu cuenta no está autorizada para crear organizaciones de crédito.',
 };

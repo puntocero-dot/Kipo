@@ -36,6 +36,7 @@ const SOURCE_LABELS: Record<string, string> = {
   expense: 'Gastos',
   reversal: 'Reversas',
   loan_disbursement: 'Desembolsos',
+  disbursement: 'Desembolsos',
   payment: 'Cobros',
 };
 

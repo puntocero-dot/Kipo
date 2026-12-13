@@ -252,10 +252,13 @@ select lives_ok(
   'bajar la tasa se permite');
 select is((select annual_rate::text from lending_api.v_loan_plans where id = (select (r ->> 'plan_id')::uuid from _p1)), '0.30000000', 'la tasa quedó en 30 %');
 
--- Plan con préstamos (guarda de F3): se simula con una tabla lending.loans
-select tests.logout();
-create table lending.loans (id uuid primary key default gen_random_uuid(), plan_id uuid not null);
-insert into lending.loans (plan_id) values ((select (r ->> 'plan_id')::uuid from _p1));
+-- Plan con préstamos (guarda de F3): ahora con un préstamo REAL creado con create_loan
+select tests.login('e0000000-0000-0000-0000-00000000000c');   -- officer
+create temp table _cl as
+  select (lending_api.upsert_client((select id from _a), gen_random_uuid(), '{"full_name":"Cliente Guarda"}',
+    '{"doc_type":"DUI","doc_number":"09999999-9"}') ->> 'client_id')::uuid as id;
+select lending_api.create_loan((select id from _a), gen_random_uuid(), (select id from _cl), (select (r ->> 'plan_id')::uuid from _p1),
+  jsonb_build_object('principal', '500', 'term_count', 6, 'first_due_date', current_date + 30));
 select tests.login('e0000000-0000-0000-0000-00000000000b');
 select throws_like(
   format($$select lending_api.upsert_loan_plan(%L, gen_random_uuid(), jsonb_build_object('id', %L::text, 'annual_rate', 0.20))$$, (select id from _a), (select r ->> 'plan_id' from _p1)),

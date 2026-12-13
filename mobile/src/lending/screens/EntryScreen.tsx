@@ -10,6 +10,7 @@ import { CreateOrganizationCard } from '../components/CreateOrganizationCard';
 import { ErrorText, Muted } from '../components/Field';
 import { MfaCard } from '../components/MfaCard';
 import { cashPosition } from '../api/capital';
+import { portfolioSummary } from '../api/loans';
 import { formatMoney } from '../format/money';
 import { useLoad } from '../hooks/useLoad';
 import { useOrgs } from '../state/orgStore';
@@ -22,6 +23,8 @@ export function EntryScreen() {
   const [mfaKnown, setMfaKnown] = useState(false);
   // Caja disponible (cuenta 1100); si falla, la tarjeta simplemente no se muestra.
   const cash = useLoad(async () => (activeOrg ? cashPosition(activeOrg.id) : null), [activeOrg?.id]);
+  // Cartera activa (capital pendiente de préstamos activos); si falla, no se muestra.
+  const portfolio = useLoad(async () => (activeOrg ? portfolioSummary(activeOrg.id) : null), [activeOrg?.id]);
 
   const onMfaChange = useCallback((s: MfaStatus) => {
     setMfaKnown(true);
@@ -51,7 +54,7 @@ export function EntryScreen() {
             {activeOrg.country} · {activeOrg.currency} · {activeOrg.timezone}
           </Muted>
           <Muted>
-            Ya puedes llevar tus clientes, definir planes de pago, cargar las tasas máximas del BCR y simular préstamos (barra de abajo). También puedes registrar socios, aportes, gastos y ver la caja (Más). Préstamos y pagos se irán habilitando por etapas.
+            Ya puedes llevar tus clientes, definir planes de pago, cargar las tasas máximas del BCR, simular y crear préstamos, aprobarlos y desembolsarlos (barra de abajo). También puedes registrar socios, aportes, gastos y ver la caja (Más). Los cobros se habilitarán en la siguiente etapa.
           </Muted>
           {cash.data?.balance ? (
             <Pressable onPress={() => router.push('/creditos/caja' as never)} accessibilityRole="link" accessibilityLabel="Caja disponible">
@@ -59,7 +62,23 @@ export function EntryScreen() {
               <Text style={{ fontFamily: fonts.displaySemibold, fontSize: 24, color: colors.textPrimary }}>{formatMoney(cash.data.balance)}</Text>
             </Pressable>
           ) : null}
+          {portfolio.data ? (
+            <Pressable onPress={() => router.push('/creditos/prestamos' as never)} accessibilityRole="link" accessibilityLabel="Cartera activa">
+              <Muted>Cartera activa</Muted>
+              <Text style={{ fontFamily: fonts.displaySemibold, fontSize: 24, color: colors.textPrimary }}>
+                {formatMoney(portfolio.data.principal_outstanding)}
+              </Text>
+              <Muted>
+                {portfolio.data.active_loans} préstamo{portfolio.data.active_loans === 1 ? '' : 's'} activo{portfolio.data.active_loans === 1 ? '' : 's'}
+                {portfolio.data.loans_in_arrears > 0 ? ` · ${portfolio.data.loans_in_arrears} en atraso` : ''}
+                {portfolio.data.pending_approval + portfolio.data.awaiting_disbursement > 0
+                  ? ` · ${portfolio.data.pending_approval} en revisión, ${portfolio.data.awaiting_disbursement} por desembolsar`
+                  : ''}
+              </Muted>
+            </Pressable>
+          ) : null}
           <SecondaryButton label="Clientes" onPress={() => router.push('/creditos/clientes')} />
+          <SecondaryButton label="Préstamos" onPress={() => router.push('/creditos/prestamos' as never)} />
           <SecondaryButton label="Planes de pago y tasas máximas" onPress={() => router.push('/creditos/mas')} />
           {organizations.length > 1 && <SecondaryButton label="Cambiar de organización" onPress={clearActiveOrg} />}
         </Card>

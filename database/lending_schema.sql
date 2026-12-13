@@ -7,7 +7,7 @@
 -- Es lo que se aplica en un proyecto Supabase nuevo al separar el módulo
 -- (docs/creditos/PLAN.md, sección 3.5).
 --
--- Fases incluidas: F0 (0028, 0029, 0030), F1 (0031 a 0035), F2 (0036, 0037).
+-- Fases incluidas: F0 (0028, 0029, 0030), F1 (0031 a 0035), F2 (0036, 0037), F3 (0038, 0039).
 
 -- ===== 0028_lending_foundation.sql =====
 -- Kipo Créditos — F0: cimientos (docs/creditos/PLAN.md, secciones 3, 4.1 y 7).
@@ -5144,3 +5144,1670 @@ grant execute on function lending_api.preview_expense(uuid, uuid, numeric, date)
 grant execute on function lending_api.record_expense(uuid, uuid, uuid, numeric, date, text, text) to authenticated;
 grant execute on function lending_api.reverse_expense(uuid, uuid, uuid, text) to authenticated;
 grant execute on function lending_api.upsert_expense_account(uuid, uuid, jsonb) to authenticated;
+
+-- ===== 0038_lending_loans.sql =====
+-- Kipo Créditos — F3: préstamos, calendarios y cuotas
+-- (docs/creditos/PLAN.md, secciones 4.3, 5.2, 6.5, 6.11 y 7).
+--
+-- Tablas de `lending`:
+--   loans              el préstamo, con los términos del plan COPIADOS al crearlo
+--                      (método, frecuencia, tasa, comisión, TEA calculada, segmento,
+--                      tope legal vigente ese día y cláusula de mora). Cambiar el plan
+--                      después no afecta a préstamos existentes.
+--   loan_schedules     versiones del calendario (solo anexado). F3 crea la versión 1
+--                      ('original'); F4 agregará las reprogramaciones por abono.
+--   loan_installments  cuotas de cada versión. Inmutables salvo `superseded`, que solo
+--                      cambia una RPC de reprogramación (futura, F4): el trigger exige
+--                      la marca de transacción `lending.reschedule = 'on'`.
+--
+-- Reglas que se hacen cumplir aquí (no en la app):
+--   * Los términos financieros de un préstamo no se editan nunca (LND012); solo
+--     cambian estado y datos de la decisión. Los estados siguen únicamente
+--     draft → pending_approval → approved → active → paid_off | written_off, o
+--     cancelled desde draft / pending_approval / approved (LND006 si no).
+--   * Nunca se borra un préstamo, un calendario ni una cuota (LND012).
+--   * El cliente y el plan son de la misma organización (llaves foráneas
+--     compuestas por org_id).
+--   * Agrega la llave foránea pendiente de F2: journal_lines.loan_id → loans.
+--   * `loans.legal_cap_id` es una copia informativa SIN llave foránea: una llave
+--     haría que TRUNCATE legal_rate_caps fallara con 0A000 en vez de LND012.
+--
+-- Funciones internas (nadie de la API las ejecuta):
+--   installment_balances    lo pendiente por cuota. En F3 nada está pagado todavía;
+--                           F4 la redefine con payment_allocations (único cambio).
+--   loan_position_calc      estado del préstamo a una fecha (6.5). La mora vale 0:
+--                           TODO F4 (6.11), con la cláusula ya copiada al préstamo.
+--   loan_cap_problem        revisa el tope legal para ESTE préstamo (TEA y TEA + mora).
+--   disbursement_plan       todo lo que el desembolso valida y calcula; la vista previa
+--                           y la escritura usan la misma función.
+--
+-- Requiere 0028–0037. Se aplica a mano en el SQL Editor. Idempotente.
+
+-- Los préstamos referencian a clientes y planes por (org_id, id).
+create unique index if not exists uq_lending_clients_org_id on lending.clients (org_id, id);
+create unique index if not exists uq_lending_plans_org_id on lending.loan_plans (org_id, id);
+
+-- ---------------------------------------------------------------------------
+-- Tablas
+-- ---------------------------------------------------------------------------
+
+create table if not exists lending.loans (
+  id                      uuid primary key default gen_random_uuid(),
+  org_id                  uuid not null references lending.organizations(id) on delete restrict,
+  code                    text not null,
+  client_id               uuid not null,
+  plan_id                 uuid not null,
+  principal               numeric(14,2) not null check (principal > 0),
+  method                  text not null check (method in ('french', 'german', 'flat')),
+  frequency               text not null check (frequency in ('weekly', 'biweekly', 'semimonthly', 'monthly')),
+  annual_rate             numeric(12,8) not null check (annual_rate >= 0 and annual_rate <= 10),
+  term_count              int not null check (term_count > 0 and term_count <= 520),
+  first_due_date          date not null,
+  origination_fee_pct     numeric(7,4) not null default 0 check (origination_fee_pct >= 0 and origination_fee_pct <= 100),
+  origination_fee_mode    text not null default 'deducted' check (origination_fee_mode in ('deducted', 'financed', 'upfront')),
+  origination_fee         numeric(14,2) not null default 0 check (origination_fee >= 0),
+  effective_annual_rate   numeric(12,8) not null,                       -- TEA calculada al crear
+  segment                 text not null check (segment in ('consumo', 'microcredito', 'empresa', 'vivienda', 'otro')),
+  legal_cap_id            uuid,                                         -- copia informativa, sin FK (ver cabecera)
+  legal_cap_rate          numeric(12,8) not null,                       -- tope vigente al crear (copia)
+  legal_cap_on            date not null,                                -- fecha con la que se buscó el tope
+  late_interest_annual    numeric(12,8) not null default 0 check (late_interest_annual >= 0 and late_interest_annual <= 10),
+  grace_days              int not null default 3 check (grace_days between 0 and 30),   -- cláusula de mora del contrato
+  status                  text not null default 'draft'
+                            check (status in ('draft', 'pending_approval', 'approved', 'active', 'paid_off', 'written_off', 'cancelled')),
+  purpose                 text check (purpose is null or char_length(purpose) <= 300),
+  collateral              text check (collateral is null or char_length(collateral) <= 500),
+  co_signer               jsonb check (co_signer is null or jsonb_typeof(co_signer) = 'object'),
+  submitted_by            uuid,
+  submitted_at            timestamptz,
+  approved_by             uuid,
+  approved_at             timestamptz,
+  approval_reason         text check (approval_reason is null or char_length(approval_reason) <= 500),
+  self_approved           boolean not null default false,
+  cancel_kind             text check (cancel_kind is null or cancel_kind in ('rejected', 'cancelled')),
+  closed_reason           text check (closed_reason is null or char_length(closed_reason) <= 500),
+  cancelled_by            uuid,
+  cancelled_at            timestamptz,
+  disbursed_by            uuid,
+  disbursed_on            date,
+  disbursement_entry_id   uuid,
+  disbursement_method     text check (disbursement_method is null or disbursement_method in ('cash', 'transfer', 'deposit', 'other')),
+  disbursement_reference  text check (disbursement_reference is null or char_length(disbursement_reference) <= 120),
+  closed_on               date,
+  created_at              timestamptz not null default now(),
+  created_by              uuid,
+  updated_at              timestamptz not null default now(),
+  updated_by              uuid,
+  unique (org_id, id),
+  unique (org_id, code),
+  foreign key (org_id, client_id) references lending.clients (org_id, id) on delete restrict,
+  foreign key (org_id, plan_id) references lending.loan_plans (org_id, id) on delete restrict,
+  foreign key (org_id, disbursement_entry_id) references lending.journal_entries (org_id, id) on delete restrict,
+  constraint loans_disbursed_has_entry
+    check (status not in ('active', 'paid_off', 'written_off')
+           or (disbursed_on is not null and disbursement_entry_id is not null)),
+  constraint loans_approved_has_approver
+    check (status not in ('approved', 'active', 'paid_off', 'written_off') or approved_by is not null),
+  constraint loans_cancelled_has_reason
+    check (status <> 'cancelled' or (cancel_kind is not null and closed_reason is not null))
+);
+create index if not exists idx_lending_loans_org_status on lending.loans (org_id, status);
+create index if not exists idx_lending_loans_client on lending.loans (org_id, client_id);
+create index if not exists idx_lending_loans_plan on lending.loans (org_id, plan_id);
+
+create table if not exists lending.loan_schedules (
+  id                        uuid primary key default gen_random_uuid(),
+  org_id                    uuid not null references lending.organizations(id) on delete restrict,
+  loan_id                   uuid not null,
+  version                   int not null check (version >= 1),
+  reason                    text not null check (reason in ('original', 'prepayment_reduce_term', 'prepayment_reduce_installment', 'restructure')),
+  starts_after_installment  int not null default 0 check (starts_after_installment >= 0),
+  created_at                timestamptz not null default now(),
+  created_by                uuid,
+  unique (loan_id, version),
+  unique (org_id, id),
+  foreign key (org_id, loan_id) references lending.loans (org_id, id) on delete restrict
+);
+
+create table if not exists lending.loan_installments (
+  id             uuid primary key default gen_random_uuid(),
+  org_id         uuid not null references lending.organizations(id) on delete restrict,
+  schedule_id    uuid not null,
+  loan_id        uuid not null,
+  number         int not null check (number >= 1),
+  due_date       date not null,
+  principal_due  numeric(14,2) not null check (principal_due >= 0),
+  interest_due   numeric(14,2) not null check (interest_due >= 0),
+  fee_due        numeric(14,2) not null default 0 check (fee_due >= 0),
+  superseded     boolean not null default false,
+  created_at     timestamptz not null default now(),
+  created_by     uuid,
+  unique (schedule_id, number),
+  unique (org_id, id),
+  foreign key (org_id, schedule_id) references lending.loan_schedules (org_id, id) on delete restrict,
+  foreign key (org_id, loan_id) references lending.loans (org_id, id) on delete restrict
+);
+-- Solo una cuota vigente por número de cada préstamo.
+create unique index if not exists uq_lending_installments_active
+  on lending.loan_installments (loan_id, number) where not superseded;
+create index if not exists idx_lending_installments_loan on lending.loan_installments (org_id, loan_id, number);
+create index if not exists idx_lending_installments_due on lending.loan_installments (org_id, due_date) where not superseded;
+
+-- Llave foránea pendiente de F2: las líneas del libro etiquetadas con un préstamo
+-- apuntan a un préstamo real de la misma organización (null = sin etiqueta).
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'fk_lending_lines_loan') then
+    alter table lending.journal_lines
+      add constraint fk_lending_lines_loan
+      foreign key (org_id, loan_id) references lending.loans (org_id, id) on delete restrict;
+  end if;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Guardas: términos inmutables, estados válidos, solo anexado
+-- ---------------------------------------------------------------------------
+
+create or replace function lending.guard_loan()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_mutable text[] := array[
+    'status', 'submitted_by', 'submitted_at', 'approved_by', 'approved_at', 'approval_reason', 'self_approved',
+    'cancel_kind', 'closed_reason', 'cancelled_by', 'cancelled_at', 'disbursed_by', 'disbursed_on',
+    'disbursement_entry_id', 'disbursement_method', 'disbursement_reference', 'closed_on',
+    'updated_at', 'updated_by'];
+begin
+  if tg_op = 'DELETE' then
+    perform lending.fail('LND012', 'Un préstamo no se borra: cancélalo con su motivo.');
+  end if;
+
+  if (to_jsonb(new) - v_mutable) is distinct from (to_jsonb(old) - v_mutable) then
+    perform lending.fail('LND012', 'Los términos de un préstamo no se editan: cancela el borrador y crea otro.');
+  end if;
+
+  if new.status is distinct from old.status
+     and (old.status, new.status) not in (
+       ('draft', 'pending_approval'), ('draft', 'cancelled'),
+       ('pending_approval', 'approved'), ('pending_approval', 'cancelled'),
+       ('approved', 'active'), ('approved', 'cancelled'),
+       ('active', 'paid_off'), ('active', 'written_off')) then
+    perform lending.fail('LND006', format('Un préstamo %s no puede pasar a %s.', old.status, new.status));
+  end if;
+  return new;
+end;
+$$;
+
+create or replace function lending.guard_installment()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if tg_op = 'DELETE' then
+    perform lending.fail('LND012', 'Las cuotas no se borran.');
+  end if;
+  if (to_jsonb(new) - 'superseded') is distinct from (to_jsonb(old) - 'superseded') then
+    perform lending.fail('LND012', 'Las cuotas no se editan; una reprogramación crea un calendario nuevo.');
+  end if;
+  if old.superseded and not new.superseded then
+    perform lending.fail('LND012', 'Una cuota reemplazada no vuelve a estar vigente.');
+  end if;
+  if new.superseded and not old.superseded
+     and coalesce(current_setting('lending.reschedule', true), '') <> 'on' then
+    perform lending.fail('LND012', 'Solo la reprogramación de un préstamo puede reemplazar cuotas.');
+  end if;
+  return new;
+end;
+$$;
+
+do $$
+declare
+  t text;
+begin
+  foreach t in array array['loans', 'loan_schedules', 'loan_installments']
+  loop
+    execute format('drop trigger if exists trg_audit on lending.%I', t);
+    execute format(
+      'create trigger trg_audit after insert or update or delete on lending.%I for each row execute function lending.audit_trigger()',
+      t
+    );
+  end loop;
+
+  -- Calendarios: solo anexado.
+  execute 'drop trigger if exists trg_immutable on lending.loan_schedules';
+  execute 'create trigger trg_immutable before update or delete on lending.loan_schedules for each row execute function lending.forbid_mutation()';
+
+  -- TRUNCATE prohibido en las tres.
+  foreach t in array array['loans', 'loan_schedules', 'loan_installments']
+  loop
+    execute format('drop trigger if exists trg_immutable_truncate on lending.%I', t);
+    execute format(
+      'create trigger trg_immutable_truncate before truncate on lending.%I for each statement execute function lending.forbid_mutation()',
+      t
+    );
+  end loop;
+end;
+$$;
+
+drop trigger if exists trg_guard on lending.loans;
+create trigger trg_guard before update or delete on lending.loans
+  for each row execute function lending.guard_loan();
+drop trigger if exists trg_guard on lending.loan_installments;
+create trigger trg_guard before update or delete on lending.loan_installments
+  for each row execute function lending.guard_installment();
+
+-- ---------------------------------------------------------------------------
+-- RLS: lectura para cualquier miembro de la organización (matriz 7.1: todos
+-- los roles ven préstamos). Escribir solo con las RPC de lending_api.
+-- ---------------------------------------------------------------------------
+alter table lending.loans             enable row level security;
+alter table lending.loan_schedules    enable row level security;
+alter table lending.loan_installments enable row level security;
+
+do $$
+declare
+  t text;
+begin
+  foreach t in array array['loans', 'loan_schedules', 'loan_installments']
+  loop
+    execute format('drop policy if exists %I on lending.%I', t || '_select', t);
+    execute format(
+      'create policy %I on lending.%I for select to authenticated using (org_id in (select lending.my_org_ids()))',
+      t || '_select', t
+    );
+  end loop;
+end;
+$$;
+
+revoke all on lending.loans, lending.loan_schedules, lending.loan_installments from public, anon, authenticated;
+grant select on lending.loans, lending.loan_schedules, lending.loan_installments to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Lo pendiente por cuota (interno)
+-- ---------------------------------------------------------------------------
+-- Una fila por cuota VIGENTE (no reemplazada) del préstamo. En F3 todavía no hay
+-- pagos, así que lo pagado es 0.
+-- TODO F4: reemplazar las columnas *_paid por la suma de payment_allocations
+-- (componentes principal / interest / fee de cada cuota, con signo para reversas).
+-- Es el ÚNICO lugar que cambia: loan_position_calc y las vistas leen de aquí.
+create or replace function lending.installment_balances(p_loan uuid)
+returns table (
+  installment_id  uuid,
+  number          int,
+  due_date        date,
+  principal_due   numeric,
+  interest_due    numeric,
+  fee_due         numeric,
+  principal_paid  numeric,
+  interest_paid   numeric,
+  fee_paid        numeric
+)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select i.id, i.number, i.due_date, i.principal_due, i.interest_due, i.fee_due,
+         0::numeric, 0::numeric, 0::numeric   -- TODO F4: payment_allocations
+  from lending.loan_installments i
+  where i.loan_id = p_loan and not i.superseded
+  order by i.number;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Posición del préstamo a una fecha (6.5)
+-- ---------------------------------------------------------------------------
+-- Importes como texto con 2 decimales. Vencida = su fecha ya pasó (due_date < as_of);
+-- una cuota que vence hoy cuenta como exigible (interés y comisión) pero no atrasada.
+-- penalty_due = 0: la mora (6.11) se construye en F4; la cláusula (tasa y gracia) ya
+-- está copiada en el préstamo y se informa en `late_clause`.
+create or replace function lending.loan_position_calc(p_loan uuid, p_as_of date)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_loan lending.loans;
+  v_live boolean;
+  v_out numeric := 0;
+  v_int_due numeric := 0;
+  v_fee_due numeric := 0;
+  v_ov_count int := 0;
+  v_ov_principal numeric := 0;
+  v_ov_interest numeric := 0;
+  v_ov_fee numeric := 0;
+  v_oldest date;
+  v_dpd int := 0;
+  v_next jsonb := null;
+  v_cur record;
+  v_prev_due date;
+  v_start date;
+  v_accrued numeric := 0;
+  v_penalty numeric := 0;           -- TODO F4 (6.11): mora sobre capital vencido
+  v_late_on boolean;
+  v_enabled boolean;
+  r record;
+begin
+  select * into v_loan from lending.loans l where l.id = p_loan;
+  if not found then
+    perform lending.fail('LND006', 'El préstamo no existe.');
+  end if;
+  v_live := v_loan.status in ('active', 'paid_off', 'written_off');
+
+  if v_live then
+    for r in select * from lending.installment_balances(p_loan) loop
+      declare
+        pu numeric := r.principal_due - r.principal_paid;
+        iu numeric := r.interest_due - r.interest_paid;
+        fu numeric := r.fee_due - r.fee_paid;
+      begin
+        v_out := v_out + pu;
+        if r.due_date <= p_as_of then
+          v_int_due := v_int_due + iu;
+          v_fee_due := v_fee_due + fu;
+        end if;
+        if r.due_date < p_as_of and (pu + iu + fu) > 0 then
+          v_ov_count := v_ov_count + 1;
+          v_ov_principal := v_ov_principal + pu;
+          v_ov_interest := v_ov_interest + iu;
+          v_ov_fee := v_ov_fee + fu;
+          if v_oldest is null or r.due_date < v_oldest then v_oldest := r.due_date; end if;
+        end if;
+        if v_next is null and (pu + iu + fu) > 0 then
+          v_next := jsonb_build_object(
+            'number', r.number,
+            'due_date', r.due_date,
+            'amount', round(pu + iu + fu, 2)::text,
+            'principal', round(pu, 2)::text,
+            'interest', round(iu, 2)::text,
+            'fee', round(fu, 2)::text,
+            'overdue', r.due_date < p_as_of,
+            'days_until_due', r.due_date - p_as_of);
+        end if;
+      end;
+    end loop;
+    if v_oldest is not null then v_dpd := p_as_of - v_oldest; end if;
+
+    -- Interés del período en curso: la primera cuota impaga que vence DESPUÉS de
+    -- as_of, prorrateada por días reales desde la cuota anterior (o el desembolso).
+    select b.number, b.due_date, b.interest_due, b.interest_paid
+      into v_cur
+    from lending.installment_balances(p_loan) b
+    where b.due_date > p_as_of
+      and (b.principal_due - b.principal_paid + b.interest_due - b.interest_paid + b.fee_due - b.fee_paid) > 0
+    order by b.number
+    limit 1;
+    if found then
+      select max(b.due_date) into v_prev_due from lending.installment_balances(p_loan) b where b.number < v_cur.number;
+      v_start := coalesce(v_prev_due, v_loan.disbursed_on);
+      if v_start is not null and p_as_of > v_start and v_cur.due_date > v_start then
+        v_accrued := greatest(0, round(v_cur.interest_due * (p_as_of - v_start) / (v_cur.due_date - v_start), 2) - v_cur.interest_paid);
+      end if;
+    end if;
+  end if;
+
+  select coalesce((o.settings ->> 'late_interest_enabled')::boolean, false) into v_enabled
+  from lending.organizations o where o.id = v_loan.org_id;
+  v_late_on := v_loan.late_interest_annual > 0;
+
+  return jsonb_build_object(
+    'loan_id', v_loan.id,
+    'code', v_loan.code,
+    'status', v_loan.status,
+    'as_of', p_as_of,
+    'principal_outstanding', round(v_out, 2)::text,
+    'interest_due_unpaid', round(v_int_due, 2)::text,
+    'fees_due_unpaid', round(v_fee_due, 2)::text,
+    'penalty_due', round(v_penalty, 2)::text,
+    'installments_overdue', v_ov_count,
+    'overdue_principal', round(v_ov_principal, 2)::text,
+    'overdue_interest', round(v_ov_interest, 2)::text,
+    'overdue_fees', round(v_ov_fee, 2)::text,
+    'overdue_total', round(v_ov_principal + v_ov_interest + v_ov_fee, 2)::text,
+    'days_past_due', v_dpd,
+    'next_installment', v_next,
+    'accrued_interest_current_period', round(v_accrued, 2)::text,
+    'payoff_amount', round(v_out + v_int_due + v_fee_due + v_penalty + v_accrued, 2)::text,
+    'late_clause', jsonb_build_object(
+      'late_interest_annual', v_loan.late_interest_annual::text,
+      'grace_days', v_loan.grace_days,
+      'in_contract', v_late_on,
+      'org_switch_on', v_enabled,
+      'charged', false)   -- TODO F4: true si in_contract y el interruptor está encendido
+  );
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Tope legal para ESTE préstamo (6.4 y 6.11)
+-- ---------------------------------------------------------------------------
+-- La guarda del plan (validate_plan_cap) muestrea montos y plazos; como la TEA flat
+-- no es monótona, aquí se vuelve a verificar con el monto y plazo reales: debe haber
+-- un tope vigente en la fecha dada para el segmento, y tanto la TEA como la TEA más
+-- la sobretasa moratoria deben quedar dentro. No lanza: devuelve el problema.
+create or replace function lending.loan_cap_problem(
+  p_org      uuid,
+  p_segment  text,
+  p_tea      numeric,
+  p_late     numeric,
+  p_as_of    date,
+  out cap_id          uuid,
+  out cap_rate        numeric,
+  out problem_code    text,
+  out problem         text
+)
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_cap lending.legal_rate_caps;
+begin
+  v_cap := lending.current_cap(p_org, p_segment, p_as_of);
+  if v_cap.id is null then
+    problem_code := 'LND010';
+    problem := format('No hay un tope legal vigente para el segmento "%s" el %s. Carga la tasa máxima del BCR primero.', p_segment, p_as_of);
+    return;
+  end if;
+  cap_id := v_cap.id;
+  cap_rate := v_cap.max_effective_annual_rate;
+  if p_tea is null then
+    problem_code := 'LND006';
+    problem := 'No se pudo calcular la TEA de este préstamo.';
+  elsif p_tea > v_cap.max_effective_annual_rate then
+    problem_code := 'LND010';
+    problem := format('La TEA de este préstamo (%s %%) supera el tope legal vigente (%s %%). Prueba con otro monto o plazo.',
+      round(p_tea * 100, 2), round(v_cap.max_effective_annual_rate * 100, 2));
+  elsif p_tea + coalesce(p_late, 0) > v_cap.max_effective_annual_rate then
+    problem_code := 'LND010';
+    problem := format('La TEA de este préstamo (%s %%) más la sobretasa moratoria (%s %%) supera el tope legal vigente (%s %%).',
+      round(p_tea * 100, 2), round(coalesce(p_late, 0) * 100, 2), round(v_cap.max_effective_annual_rate * 100, 2));
+  end if;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Desembolso: validaciones y cálculo (interno; vista previa y escritura comparten)
+-- ---------------------------------------------------------------------------
+-- Comisión descontada (5.2): debe 1200 por el principal; haber 1100 por lo entregado
+-- (principal − comisión) y haber 4200 por la comisión. Con comisión 0 el modo da igual.
+-- Las comisiones 'financed' y 'upfront' no tienen asiento definido en el plan: se
+-- rechazan (LND006) hasta que se decida su tratamiento contable.
+-- No lanza: devuelve ok / problem_code / problem y los importes. Con
+-- p_check_cash = false omite la guarda de caja (solicitud de aprobación).
+create or replace function lending.disbursement_plan(
+  p_loan        lending.loans,
+  p_date        date,
+  p_check_cash  boolean default true
+)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_org uuid := p_loan.org_id;
+  v_today date := lending.org_today(p_loan.org_id);
+  v_closed date;
+  v_status text;
+  v_client_status text;
+  v_fee numeric := p_loan.origination_fee;
+  v_cash_out numeric;
+  v_cash_before numeric;
+  v_min numeric;
+  v_code text;
+  v_problem text;
+  v_cap record;
+begin
+  v_cash_out := p_loan.principal - case when v_fee > 0 then v_fee else 0 end;
+
+  select o.closed_through into v_closed from lending.organizations o where o.id = v_org;
+  select c.status into v_client_status from lending.clients c where c.id = p_loan.client_id;
+
+  if p_loan.status <> 'approved' then
+    v_code := 'LND006';
+    v_problem := format('Solo se desembolsan préstamos aprobados (este está %s).', p_loan.status);
+  elsif v_client_status is distinct from 'active' then
+    v_code := 'LND006';
+    v_problem := 'El cliente está bloqueado o archivado: no se le puede desembolsar.';
+  elsif v_fee > 0 and p_loan.origination_fee_mode <> 'deducted' then
+    v_code := 'LND006';
+    v_problem := 'Todavía no se desembolsan préstamos con comisión financiada o pagada al inicio: usa un plan con comisión descontada o sin comisión.';
+  elsif p_date is null then
+    v_code := 'LND006';
+    v_problem := 'La fecha del desembolso es obligatoria.';
+  elsif v_closed is not null and p_date <= v_closed then
+    v_code := 'LND011';
+    v_problem := format('La fecha %s cae en un período cerrado (hasta el %s).', p_date, v_closed);
+  elsif p_date > v_today then
+    v_code := 'LND006';
+    v_problem := 'La fecha del desembolso no puede ser futura.';
+  elsif p_date < (v_today - interval '1 year')::date then
+    v_code := 'LND006';
+    v_problem := 'La fecha del desembolso debe estar dentro del último año.';
+  elsif p_loan.first_due_date <= p_date then
+    v_code := 'LND006';
+    v_problem := format('La primera cuota vence el %s, que no es posterior al desembolso (%s). Crea el préstamo con otra fecha de primera cuota.',
+      p_loan.first_due_date, p_date);
+  else
+    -- Desembolsar es un préstamo nuevo: el tope vigente ese día debe seguir cumpliéndose.
+    select * into v_cap from lending.loan_cap_problem(v_org, p_loan.segment, p_loan.effective_annual_rate, p_loan.late_interest_annual, p_date);
+    if v_cap.problem is not null then
+      v_code := v_cap.problem_code;
+      v_problem := v_cap.problem;
+    end if;
+  end if;
+
+  v_cash_before := lending.balance_as_of(v_org, '1100', null, p_date, 1);
+  if v_problem is null and p_check_cash then
+    v_min := lending.min_balance(v_org, '1100', null, p_date, 1, p_date, -v_cash_out);
+    if v_min < 0 then
+      v_code := 'LND001';
+      v_problem := format('Saldo de caja insuficiente: faltan $%s para desembolsar.', to_char(abs(v_min), 'FM999999999990.00'));
+    end if;
+  end if;
+
+  return jsonb_build_object(
+    'ok', v_problem is null,
+    'problem_code', v_code,
+    'problem', v_problem,
+    'loan_id', p_loan.id,
+    'code', p_loan.code,
+    'disbursed_on', p_date,
+    'principal', p_loan.principal::text,
+    'fee', v_fee::text,
+    'cash_out', round(v_cash_out, 2)::text,
+    'cash_before', round(v_cash_before, 2)::text,
+    'cash_after', round(v_cash_before - v_cash_out, 2)::text,
+    'first_due_date', p_loan.first_due_date,
+    'lines', jsonb_build_array(
+      jsonb_build_object('account', '1200', 'name', 'Cartera de préstamos (capital)', 'debit', p_loan.principal::text, 'credit', '0.00'),
+      jsonb_build_object('account', '1100', 'name', 'Caja y bancos', 'debit', '0.00', 'credit', round(v_cash_out, 2)::text)
+    ) || case when v_fee > 0
+              then jsonb_build_array(jsonb_build_object('account', '4200', 'name', 'Ingreso por comisiones', 'debit', '0.00', 'credit', v_fee::text))
+              else '[]'::jsonb end
+  );
+end;
+$$;
+
+revoke all on function
+  lending.guard_loan(),
+  lending.guard_installment(),
+  lending.installment_balances(uuid),
+  lending.loan_position_calc(uuid, date),
+  lending.loan_cap_problem(uuid, text, numeric, numeric, date),
+  lending.disbursement_plan(lending.loans, date, boolean)
+  from public, anon, authenticated;
+
+-- ===== 0039_lending_api_loans.sql =====
+-- Kipo Créditos — F3: API de préstamos y desembolso
+-- (docs/creditos/PLAN.md, secciones 5.2, 6.5, 7 y 8).
+--
+-- Vistas de lectura (security_invoker; la RLS de 0038 deja leer a cualquier miembro):
+--   v_loans         préstamos con cliente, plan, saldo de capital, días de atraso y
+--                   próxima cuota (hoy en la zona horaria de la organización)
+--   v_loan_detail   ficha completa de un préstamo (términos copiados, tope legal,
+--                   quién lo creó, aprobó y desembolsó, asiento del desembolso)
+--   v_installments  cuotas con su estado (paid / overdue / due_soon / pending /
+--                   scheduled / superseded) y días de atraso
+--   v_approvals     aprobaciones (doble control) con el préstamo asociado; solo
+--                   owner / admin / auditor
+--
+-- RPC de escritura (security definer, search_path vacío, llave de idempotencia, rol
+-- + aal2 + organización activa ANTES de tocar nada):
+--   create_loan                        owner / admin / officer   → borrador
+--   submit_loan                        owner / admin / officer   → pending_approval
+--   approve_loan                       owner / admin             → approved
+--   reject_loan                        owner / admin  (motivo)   → cancelled (rechazado)
+--   cancel_loan                        owner / admin; officer solo sus borradores o
+--                                      pendientes (motivo)       → cancelled
+--   disburse_loan                      owner / admin             → active + asiento
+--   decide_approval                    owner / admin             (solo 'disburse' en F3)
+-- RPC de lectura (sin efectos): preview_disbursement (owner / admin),
+--   loan_position y portfolio_summary (cualquier miembro).
+--
+-- "Crear y aprobar" en una sola pantalla = create_loan + approve_loan (dos RPC, dos
+-- eventos de bitácora): approve_loan acepta un borrador y lo envía implícitamente.
+--
+-- Doble control (7.2): apagado → quien creó puede aprobar (se registra
+-- self_approved = true). Encendido → quien aprueba debe ser otra persona que quien
+-- solicitó (LND016), y un desembolso desde el umbral (`dual_control_threshold`) pasa
+-- por `approvals`: disburse_loan crea la solicitud y otra persona la decide con
+-- decide_approval; luego se vuelve a llamar a disburse_loan. Con doble control
+-- apagado, un desembolso desde el umbral exige motivo y queda como auto-aprobado.
+--
+-- Códigos: LND001 caja insuficiente, LND006 datos o estado inválidos, LND010 tope
+-- legal, LND011 período cerrado, LND016 (nuevo) doble control: debe decidir otra persona.
+--
+-- Requiere 0028–0038. Idempotente.
+
+-- ---------------------------------------------------------------------------
+-- Auxiliar interno: ¿qué exige el desembolso de este préstamo?
+-- ---------------------------------------------------------------------------
+create or replace function lending.disbursement_gate(
+  p_loan             lending.loans,
+  out dual           boolean,
+  out big            boolean,
+  out threshold      numeric,
+  out approval_id    uuid,
+  out approval_status text
+)
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_settings jsonb;
+begin
+  select o.settings into v_settings from lending.organizations o where o.id = p_loan.org_id;
+  dual := coalesce((v_settings ->> 'dual_control')::boolean, false);
+  threshold := coalesce(nullif(v_settings ->> 'dual_control_threshold', '')::numeric, 1000);
+  big := p_loan.principal >= threshold;
+  -- Una aprobación 'approved' pesa más que una 'pending'.
+  select a.id, a.status
+    into approval_id, approval_status
+  from lending.approvals a
+  where a.org_id = p_loan.org_id and a.action = 'disburse' and a.target_id = p_loan.id
+    and a.status in ('approved', 'pending')
+  order by (a.status = 'approved') desc, a.created_at desc
+  limit 1;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Vistas
+-- ---------------------------------------------------------------------------
+
+-- TODO F4: lo "pendiente" de una cuota será principal/interés/comisión menos
+-- payment_allocations; hoy nada está pagado (ver lending.installment_balances).
+create or replace view lending_api.v_loans
+with (security_invoker = true) as
+select
+  l.id,
+  l.org_id,
+  l.code,
+  l.client_id,
+  c.code as client_code,
+  c.full_name as client_name,
+  l.plan_id,
+  p.name as plan_name,
+  l.principal,
+  l.method,
+  l.frequency,
+  l.annual_rate,
+  l.term_count,
+  l.first_due_date,
+  l.origination_fee,
+  l.origination_fee_mode,
+  l.effective_annual_rate,
+  l.segment,
+  l.legal_cap_rate,
+  l.late_interest_annual,
+  l.grace_days,
+  l.status,
+  l.cancel_kind,
+  l.disbursed_on,
+  l.created_at,
+  l.created_by,
+  (select mb.display_name from lending.members mb where mb.org_id = l.org_id and mb.auth_user_id = l.created_by) as created_by_name,
+  (case when l.status = 'active' then coalesce(b.principal_outstanding, 0) else 0 end)::numeric(14,2) as principal_outstanding,
+  (case when l.status = 'active' then coalesce(b.overdue_count, 0) else 0 end)::int as installments_overdue,
+  (case when l.status = 'active' then coalesce(b.days_past_due, 0) else 0 end)::int as days_past_due,
+  (case when l.status = 'active' then b.next_due_date end) as next_due_date,
+  (case when l.status = 'active' then b.next_amount end)::numeric(14,2) as next_amount
+from lending.loans l
+join lending.clients c on c.id = l.client_id
+left join lending.loan_plans p on p.id = l.plan_id
+join lending.organizations o on o.id = l.org_id
+left join lateral (
+  select
+    sum(x.principal_due) as principal_outstanding,
+    count(*) filter (where x.due_date < x.today) as overdue_count,
+    greatest(0, max(x.today) - min(x.due_date) filter (where x.due_date < x.today)) as days_past_due,
+    min(x.due_date) as next_due_date,
+    (array_agg(x.principal_due + x.interest_due + x.fee_due order by x.number))[1] as next_amount
+  from (
+    select i.number, i.due_date, i.principal_due, i.interest_due, i.fee_due,
+           (now() at time zone o.timezone)::date as today
+    from lending.loan_installments i
+    where i.loan_id = l.id and not i.superseded
+  ) x
+) b on true;
+
+create or replace view lending_api.v_loan_detail
+with (security_invoker = true) as
+select
+  l.id,
+  l.org_id,
+  l.code,
+  l.client_id,
+  c.code as client_code,
+  c.full_name as client_name,
+  c.doc_type as client_doc_type,
+  c.doc_masked as client_doc_masked,
+  c.phone as client_phone,
+  l.plan_id,
+  p.name as plan_name,
+  l.principal,
+  l.method,
+  l.frequency,
+  l.annual_rate,
+  l.term_count,
+  l.first_due_date,
+  l.origination_fee_pct,
+  l.origination_fee_mode,
+  l.origination_fee,
+  l.effective_annual_rate,
+  l.segment,
+  l.legal_cap_id,
+  l.legal_cap_rate,
+  l.legal_cap_on,
+  l.late_interest_annual,
+  l.grace_days,
+  l.status,
+  l.cancel_kind,
+  l.closed_reason,
+  l.purpose,
+  l.collateral,
+  l.co_signer,
+  l.submitted_by,
+  l.submitted_at,
+  l.approved_by,
+  l.approved_at,
+  l.approval_reason,
+  l.self_approved,
+  l.cancelled_by,
+  l.cancelled_at,
+  l.disbursed_by,
+  l.disbursed_on,
+  l.disbursement_method,
+  l.disbursement_reference,
+  l.disbursement_entry_id,
+  l.closed_on,
+  l.created_at,
+  l.created_by,
+  l.updated_at,
+  o.currency,
+  (select mb.display_name from lending.members mb where mb.org_id = l.org_id and mb.auth_user_id = l.created_by) as created_by_name,
+  (select mb.display_name from lending.members mb where mb.org_id = l.org_id and mb.auth_user_id = l.submitted_by) as submitted_by_name,
+  (select mb.display_name from lending.members mb where mb.org_id = l.org_id and mb.auth_user_id = l.approved_by) as approved_by_name,
+  (select mb.display_name from lending.members mb where mb.org_id = l.org_id and mb.auth_user_id = l.disbursed_by) as disbursed_by_name,
+  (select mb.display_name from lending.members mb where mb.org_id = l.org_id and mb.auth_user_id = l.cancelled_by) as cancelled_by_name,
+  (select e.number from lending.journal_entries e where e.id = l.disbursement_entry_id) as disbursement_entry_number,
+  (select a.id from lending.approvals a
+    where a.org_id = l.org_id and a.action = 'disburse' and a.target_id = l.id and a.status = 'pending'
+    order by a.created_at desc limit 1) as pending_approval_id,
+  exists (select 1 from lending.approvals a
+    where a.org_id = l.org_id and a.action = 'disburse' and a.target_id = l.id and a.status = 'approved') as disbursement_approved
+from lending.loans l
+join lending.clients c on c.id = l.client_id
+left join lending.loan_plans p on p.id = l.plan_id
+join lending.organizations o on o.id = l.org_id;
+
+create or replace view lending_api.v_installments
+with (security_invoker = true) as
+select
+  x.id,
+  x.org_id,
+  x.loan_id,
+  x.loan_code,
+  x.schedule_id,
+  x.schedule_version,
+  x.number,
+  x.due_date,
+  x.principal_due,
+  x.interest_due,
+  x.fee_due,
+  x.total_due,
+  x.principal_paid,
+  x.interest_paid,
+  x.fee_paid,
+  x.balance_due,
+  x.superseded,
+  (case
+     when x.superseded then 'superseded'
+     when x.loan_status not in ('active', 'paid_off', 'written_off') then 'scheduled'
+     when x.balance_due = 0 then 'paid'
+     when x.due_date < x.today then 'overdue'
+     when x.due_date <= x.today + 3 then 'due_soon'
+     else 'pending'
+   end) as status,
+  (case
+     when not x.superseded and x.loan_status = 'active' and x.balance_due > 0 and x.due_date < x.today
+       then x.today - x.due_date
+     else 0
+   end)::int as days_past_due
+from (
+  select
+    i.id, i.org_id, i.loan_id, l.code as loan_code, l.status as loan_status,
+    i.schedule_id, s.version as schedule_version, i.number, i.due_date,
+    i.principal_due, i.interest_due, i.fee_due,
+    (i.principal_due + i.interest_due + i.fee_due)::numeric(14,2) as total_due,
+    -- TODO F4: lo pagado sale de payment_allocations.
+    0::numeric(14,2) as principal_paid,
+    0::numeric(14,2) as interest_paid,
+    0::numeric(14,2) as fee_paid,
+    (i.principal_due + i.interest_due + i.fee_due)::numeric(14,2) as balance_due,
+    i.superseded,
+    (now() at time zone o.timezone)::date as today
+  from lending.loan_installments i
+  join lending.loans l on l.id = i.loan_id
+  join lending.loan_schedules s on s.id = i.schedule_id
+  join lending.organizations o on o.id = i.org_id
+) x;
+
+create or replace view lending_api.v_approvals
+with (security_invoker = true) as
+select
+  a.id,
+  a.org_id,
+  a.action,
+  a.target_id,
+  a.status,
+  a.payload,
+  a.requested_by,
+  (select mb.display_name from lending.members mb where mb.org_id = a.org_id and mb.auth_user_id = a.requested_by) as requested_by_name,
+  a.decided_by,
+  (select mb.display_name from lending.members mb where mb.org_id = a.org_id and mb.auth_user_id = a.decided_by) as decided_by_name,
+  a.decided_at,
+  a.reason,
+  a.created_at,
+  l.code as loan_code,
+  l.principal as loan_principal,
+  c.full_name as client_name
+from lending.approvals a
+left join lending.loans l on a.action = 'disburse' and l.id = a.target_id
+left join lending.clients c on c.id = l.client_id
+where lending.has_role(a.org_id, array['owner', 'admin', 'auditor']);
+
+revoke all on lending_api.v_loans, lending_api.v_loan_detail, lending_api.v_installments, lending_api.v_approvals
+  from public, anon, authenticated;
+grant select on lending_api.v_loans, lending_api.v_loan_detail, lending_api.v_installments, lending_api.v_approvals
+  to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- create_loan
+-- ---------------------------------------------------------------------------
+-- p_terms: {"principal": "1000.00", "term_count": 6, "first_due_date": "2025-02-01",
+--           "purpose": "...", "collateral": "...", "co_signer": {name, phone, relationship, address}}.
+-- Todo lo demás (método, frecuencia, tasa, comisión, mora, segmento) se COPIA del
+-- plan. El calendario y la TEA salen de las mismas funciones que preview_schedule,
+-- así que el calendario guardado es idéntico al simulado. El tope legal se revisa
+-- aquí con el monto y plazo reales (la TEA flat no es monótona) contra el tope
+-- vigente HOY para el segmento del plan, y queda copiado en el préstamo.
+create or replace function lending_api.create_loan(
+  p_org_id            uuid,
+  p_idempotency_key   uuid,
+  p_client_id         uuid,
+  p_plan_id           uuid,
+  p_terms             jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_prev jsonb;
+  v_key text;
+  v_client lending.clients;
+  v_plan lending.loan_plans;
+  v_today date;
+  v_principal numeric;
+  v_term int;
+  v_first date;
+  v_purpose text;
+  v_collateral text;
+  v_cosigner jsonb := null;
+  v_cs_key text;
+  v_calc jsonb;
+  v_tea numeric;
+  v_fee numeric;
+  v_cap record;
+  v_grace int;
+  v_n bigint;
+  v_code text;
+  v_id uuid := gen_random_uuid();
+  v_sched uuid := gen_random_uuid();
+  v_result jsonb;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin', 'officer']);
+  perform lending.assert_aal2(p_org_id);
+  perform lending.assert_org_active(p_org_id);
+  v_prev := lending.idem_begin(p_org_id, p_idempotency_key, 'create_loan');
+  if v_prev is not null then
+    return v_prev || jsonb_build_object('replayed', true);
+  end if;
+
+  if p_terms is null or jsonb_typeof(p_terms) <> 'object' then
+    perform lending.fail('LND006', 'Faltan las condiciones del préstamo.');
+  end if;
+  for v_key in select jsonb_object_keys(p_terms) loop
+    if v_key <> all (array['principal', 'term_count', 'first_due_date', 'purpose', 'collateral', 'co_signer']) then
+      perform lending.fail('LND006', format('Campo desconocido en las condiciones: %s (los términos financieros salen del plan).', v_key));
+    end if;
+  end loop;
+
+  v_today := lending.org_today(p_org_id);
+  v_principal := lending.json_num(p_terms, 'principal', 'El monto', 0.01, 10000000, 2);
+  v_term := lending.json_num(p_terms, 'term_count', 'El plazo', 1, 520, 0)::int;
+  v_first := lending.json_date(p_terms, 'first_due_date', 'La fecha de la primera cuota');
+  if v_principal is null then perform lending.fail('LND006', 'El monto es obligatorio.'); end if;
+  if v_term is null then perform lending.fail('LND006', 'El plazo es obligatorio.'); end if;
+  if v_first is null then perform lending.fail('LND006', 'La fecha de la primera cuota es obligatoria.'); end if;
+  v_purpose := lending.json_text(p_terms, 'purpose', 'El destino del crédito', 1, 300);
+  v_collateral := lending.json_text(p_terms, 'collateral', 'La garantía', 1, 500);
+
+  if p_terms ? 'co_signer' and jsonb_typeof(p_terms -> 'co_signer') <> 'null' then
+    if jsonb_typeof(p_terms -> 'co_signer') <> 'object' then
+      perform lending.fail('LND006', 'Los datos del codeudor no son válidos.');
+    end if;
+    for v_cs_key in select jsonb_object_keys(p_terms -> 'co_signer') loop
+      if v_cs_key <> all (array['name', 'phone', 'relationship', 'address']) then
+        perform lending.fail('LND006', format('Campo desconocido en el codeudor: %s.', v_cs_key));
+      end if;
+    end loop;
+    v_cosigner := jsonb_strip_nulls(jsonb_build_object(
+      'name', lending.json_text(p_terms -> 'co_signer', 'name', 'El nombre del codeudor', 2, 160, true),
+      'phone', lending.json_text(p_terms -> 'co_signer', 'phone', 'El teléfono del codeudor', 6, 30),
+      'relationship', lending.json_text(p_terms -> 'co_signer', 'relationship', 'El parentesco del codeudor', 2, 60),
+      'address', lending.json_text(p_terms -> 'co_signer', 'address', 'La dirección del codeudor', 2, 300)));
+  end if;
+
+  select * into v_client from lending.clients c where c.id = p_client_id and c.org_id = p_org_id;
+  if not found then
+    perform lending.fail('LND006', 'El cliente no existe en esta organización.');
+  end if;
+  if v_client.status <> 'active' then
+    perform lending.fail('LND006', 'El cliente está bloqueado o archivado: no se le puede crear un préstamo.');
+  end if;
+
+  select * into v_plan from lending.loan_plans p where p.id = p_plan_id and p.org_id = p_org_id;
+  if not found then
+    perform lending.fail('LND006', 'El plan de pago no existe en esta organización.');
+  end if;
+  if not v_plan.active then
+    perform lending.fail('LND006', 'El plan de pago está inactivo.');
+  end if;
+
+  -- Límites del plan
+  if v_principal < v_plan.min_amount or v_principal > v_plan.max_amount then
+    perform lending.fail('LND006', format('El monto de este plan va de $%s a $%s.', v_plan.min_amount, v_plan.max_amount));
+  end if;
+  if v_term < v_plan.min_term or v_term > v_plan.max_term then
+    perform lending.fail('LND006', format('El plazo de este plan va de %s a %s cuotas.', v_plan.min_term, v_plan.max_term));
+  end if;
+  if v_first < v_today - 366 or v_first > v_today + 366 then
+    perform lending.fail('LND006', 'La fecha de la primera cuota debe estar dentro de un año de hoy.');
+  end if;
+
+  -- Misma función que preview_schedule: el calendario guardado = el simulado.
+  v_calc := lending.loan_terms_calc(v_plan.method, v_plan.frequency, v_principal, v_plan.annual_rate, v_term, v_first,
+                                    v_plan.origination_fee_pct, v_plan.origination_fee_mode);
+  v_tea := (v_calc ->> 'effective_annual_rate')::numeric;
+  v_fee := (v_calc ->> 'fee')::numeric;
+
+  if v_fee > 0 and v_plan.origination_fee_mode <> 'deducted' then
+    perform lending.fail('LND006', 'Todavía no se desembolsan préstamos con comisión financiada o pagada al inicio: usa un plan con comisión descontada o sin comisión.');
+  end if;
+
+  -- Tope legal para ESTE préstamo (TEA y TEA + sobretasa moratoria), vigente hoy.
+  select * into v_cap from lending.loan_cap_problem(p_org_id, v_plan.segment, v_tea, v_plan.late_interest_annual, v_today);
+  if v_cap.problem is not null then
+    perform lending.fail(v_cap.problem_code, v_cap.problem);
+  end if;
+
+  v_grace := coalesce(v_plan.grace_days,
+    (select (o.settings ->> 'grace_days')::int from lending.organizations o where o.id = p_org_id), 3);
+
+  update lending.counters set next = next + 1
+   where org_id = p_org_id and kind = 'loan'
+  returning next - 1 into v_n;
+  if v_n is null then
+    perform lending.fail('LND007', 'La organización no tiene contador de préstamos.');
+  end if;
+  v_code := 'PR-' || lpad(v_n::text, 6, '0');
+
+  insert into lending.loans (
+    id, org_id, code, client_id, plan_id, principal, method, frequency, annual_rate, term_count, first_due_date,
+    origination_fee_pct, origination_fee_mode, origination_fee, effective_annual_rate, segment,
+    legal_cap_id, legal_cap_rate, legal_cap_on, late_interest_annual, grace_days, status,
+    purpose, collateral, co_signer, created_by, updated_by
+  ) values (
+    v_id, p_org_id, v_code, v_client.id, v_plan.id, v_principal, v_plan.method, v_plan.frequency, v_plan.annual_rate, v_term, v_first,
+    v_plan.origination_fee_pct, v_plan.origination_fee_mode, v_fee, v_tea, v_plan.segment,
+    v_cap.cap_id, v_cap.cap_rate, v_today, v_plan.late_interest_annual, v_grace, 'draft',
+    v_purpose, v_collateral, v_cosigner, auth.uid(), auth.uid()
+  );
+
+  insert into lending.loan_schedules (id, org_id, loan_id, version, reason, starts_after_installment, created_by)
+  values (v_sched, p_org_id, v_id, 1, 'original', 0, auth.uid());
+
+  insert into lending.loan_installments (org_id, schedule_id, loan_id, number, due_date, principal_due, interest_due, fee_due, created_by)
+  select p_org_id, v_sched, v_id,
+         (e ->> 'number')::int, (e ->> 'due_date')::date,
+         (e ->> 'principal')::numeric, (e ->> 'interest')::numeric, 0, auth.uid()
+  from jsonb_array_elements(v_calc -> 'installments') e;
+
+  v_result := jsonb_build_object(
+    'loan_id', v_id,
+    'code', v_code,
+    'status', 'draft',
+    'principal', v_principal::text,
+    'term_count', v_term,
+    'effective_annual_rate', v_tea::text,
+    'legal_cap_rate', v_cap.cap_rate::text,
+    'fee', v_fee::text,
+    'net_to_client', v_calc ->> 'net_to_client',
+    'total_payments', v_calc ->> 'total_payments',
+    'total_interest', v_calc ->> 'total_interest',
+    'first_installment', (v_calc -> 'installments' -> 0 ->> 'payment'),
+    'replayed', false);
+
+  perform lending.audit(p_org_id, 'create_loan', 'loans', v_id, null,
+    jsonb_build_object('code', v_code, 'client', v_client.code, 'plan', v_plan.name, 'principal', v_principal::text,
+                       'term_count', v_term, 'effective_annual_rate', v_tea::text, 'legal_cap_rate', v_cap.cap_rate::text));
+  perform lending.idem_end(p_org_id, p_idempotency_key, 'create_loan', v_result);
+  return v_result;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- submit_loan / approve_loan / reject_loan / cancel_loan
+-- ---------------------------------------------------------------------------
+create or replace function lending_api.submit_loan(
+  p_org_id            uuid,
+  p_idempotency_key   uuid,
+  p_loan_id           uuid
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_prev jsonb;
+  v_loan lending.loans;
+  v_result jsonb;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin', 'officer']);
+  perform lending.assert_aal2(p_org_id);
+  perform lending.assert_org_active(p_org_id);
+  v_prev := lending.idem_begin(p_org_id, p_idempotency_key, 'submit_loan');
+  if v_prev is not null then
+    return v_prev || jsonb_build_object('replayed', true);
+  end if;
+
+  select * into v_loan from lending.loans l where l.id = p_loan_id and l.org_id = p_org_id for update;
+  if not found then
+    perform lending.fail('LND006', 'El préstamo no existe en esta organización.');
+  end if;
+  if v_loan.status <> 'draft' then
+    perform lending.fail('LND006', format('Solo se envía a aprobación un borrador (este está %s).', v_loan.status));
+  end if;
+
+  update lending.loans set status = 'pending_approval', submitted_by = auth.uid(), submitted_at = now(),
+                           updated_at = now(), updated_by = auth.uid()
+   where id = v_loan.id;
+
+  v_result := jsonb_build_object('loan_id', v_loan.id, 'code', v_loan.code, 'status', 'pending_approval', 'replayed', false);
+  perform lending.audit(p_org_id, 'submit_loan', 'loans', v_loan.id,
+    jsonb_build_object('status', v_loan.status), jsonb_build_object('status', 'pending_approval', 'code', v_loan.code));
+  perform lending.idem_end(p_org_id, p_idempotency_key, 'submit_loan', v_result);
+  return v_result;
+end;
+$$;
+
+-- Acepta un préstamo en revisión o un borrador (en ese caso lo envía implícitamente
+-- en la misma transacción: es el paso "Crear y aprobar"). Con doble control, quien
+-- aprueba no puede ser quien solicitó (LND016).
+create or replace function lending_api.approve_loan(
+  p_org_id            uuid,
+  p_idempotency_key   uuid,
+  p_loan_id           uuid,
+  p_reason            text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_prev jsonb;
+  v_loan lending.loans;
+  v_reason text := nullif(btrim(coalesce(p_reason, '')), '');
+  v_requester uuid;
+  v_dual boolean;
+  v_self boolean;
+  v_implicit boolean;
+  v_result jsonb;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin']);
+  perform lending.assert_aal2(p_org_id);
+  perform lending.assert_org_active(p_org_id);
+  v_prev := lending.idem_begin(p_org_id, p_idempotency_key, 'approve_loan');
+  if v_prev is not null then
+    return v_prev || jsonb_build_object('replayed', true);
+  end if;
+  if v_reason is not null and char_length(v_reason) > 500 then
+    perform lending.fail('LND006', 'El motivo admite hasta 500 caracteres.');
+  end if;
+
+  select * into v_loan from lending.loans l where l.id = p_loan_id and l.org_id = p_org_id for update;
+  if not found then
+    perform lending.fail('LND006', 'El préstamo no existe en esta organización.');
+  end if;
+  if v_loan.status not in ('draft', 'pending_approval') then
+    perform lending.fail('LND006', format('Solo se aprueba un préstamo en borrador o en revisión (este está %s).', v_loan.status));
+  end if;
+
+  v_implicit := v_loan.status = 'draft';
+  v_requester := coalesce(v_loan.submitted_by, v_loan.created_by);
+  v_dual := coalesce((select (o.settings ->> 'dual_control')::boolean from lending.organizations o where o.id = p_org_id), false);
+  v_self := v_requester is not distinct from auth.uid();
+  if v_dual and v_self then
+    perform lending.fail('LND016', 'Con doble control activo, el préstamo debe aprobarlo otra persona distinta de quien lo solicitó.');
+  end if;
+
+  if v_implicit then
+    update lending.loans set status = 'pending_approval', submitted_by = auth.uid(), submitted_at = now(),
+                             updated_at = now(), updated_by = auth.uid()
+     where id = v_loan.id;
+  end if;
+  update lending.loans set status = 'approved', approved_by = auth.uid(), approved_at = now(),
+                           approval_reason = v_reason, self_approved = v_self,
+                           updated_at = now(), updated_by = auth.uid()
+   where id = v_loan.id;
+
+  v_result := jsonb_build_object('loan_id', v_loan.id, 'code', v_loan.code, 'status', 'approved',
+                                 'self_approved', v_self, 'replayed', false);
+  perform lending.audit(p_org_id, 'approve_loan', 'loans', v_loan.id,
+    jsonb_build_object('status', v_loan.status),
+    jsonb_build_object('status', 'approved', 'code', v_loan.code, 'reason', v_reason,
+                       'self_approved', v_self, 'implicit_submit', v_implicit));
+  perform lending.idem_end(p_org_id, p_idempotency_key, 'approve_loan', v_result);
+  return v_result;
+end;
+$$;
+
+create or replace function lending_api.reject_loan(
+  p_org_id            uuid,
+  p_idempotency_key   uuid,
+  p_loan_id           uuid,
+  p_reason            text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_prev jsonb;
+  v_loan lending.loans;
+  v_reason text;
+  v_result jsonb;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin']);
+  perform lending.assert_aal2(p_org_id);
+  perform lending.assert_org_active(p_org_id);
+  v_prev := lending.idem_begin(p_org_id, p_idempotency_key, 'reject_loan');
+  if v_prev is not null then
+    return v_prev || jsonb_build_object('replayed', true);
+  end if;
+  v_reason := lending.require_reason(p_reason, 'rechazar el préstamo');
+
+  select * into v_loan from lending.loans l where l.id = p_loan_id and l.org_id = p_org_id for update;
+  if not found then
+    perform lending.fail('LND006', 'El préstamo no existe en esta organización.');
+  end if;
+  if v_loan.status <> 'pending_approval' then
+    perform lending.fail('LND006', format('Solo se rechaza un préstamo en revisión (este está %s).', v_loan.status));
+  end if;
+
+  update lending.loans set status = 'cancelled', cancel_kind = 'rejected', closed_reason = v_reason,
+                           cancelled_by = auth.uid(), cancelled_at = now(), updated_at = now(), updated_by = auth.uid()
+   where id = v_loan.id;
+
+  v_result := jsonb_build_object('loan_id', v_loan.id, 'code', v_loan.code, 'status', 'cancelled', 'cancel_kind', 'rejected', 'replayed', false);
+  perform lending.audit(p_org_id, 'reject_loan', 'loans', v_loan.id,
+    jsonb_build_object('status', v_loan.status),
+    jsonb_build_object('status', 'cancelled', 'cancel_kind', 'rejected', 'code', v_loan.code, 'reason', v_reason));
+  perform lending.idem_end(p_org_id, p_idempotency_key, 'reject_loan', v_result);
+  return v_result;
+end;
+$$;
+
+-- Cancela un préstamo ANTES de desembolsarlo. owner/admin cualquiera; el asesor
+-- solo los borradores o préstamos en revisión que él creó.
+create or replace function lending_api.cancel_loan(
+  p_org_id            uuid,
+  p_idempotency_key   uuid,
+  p_loan_id           uuid,
+  p_reason            text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_prev jsonb;
+  v_loan lending.loans;
+  v_reason text;
+  v_result jsonb;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin', 'officer']);
+  perform lending.assert_aal2(p_org_id);
+  perform lending.assert_org_active(p_org_id);
+  v_prev := lending.idem_begin(p_org_id, p_idempotency_key, 'cancel_loan');
+  if v_prev is not null then
+    return v_prev || jsonb_build_object('replayed', true);
+  end if;
+  v_reason := lending.require_reason(p_reason, 'cancelar el préstamo');
+
+  select * into v_loan from lending.loans l where l.id = p_loan_id and l.org_id = p_org_id for update;
+  if not found then
+    perform lending.fail('LND006', 'El préstamo no existe en esta organización.');
+  end if;
+  if not lending.has_role(p_org_id, array['owner', 'admin'])
+     and not (v_loan.created_by is not distinct from auth.uid() and v_loan.status in ('draft', 'pending_approval')) then
+    perform lending.fail('LND003', 'Un asesor solo cancela sus propios borradores o préstamos en revisión.');
+  end if;
+  if v_loan.status not in ('draft', 'pending_approval', 'approved') then
+    perform lending.fail('LND006', format('Un préstamo %s ya no se puede cancelar.', v_loan.status));
+  end if;
+
+  update lending.loans set status = 'cancelled', cancel_kind = 'cancelled', closed_reason = v_reason,
+                           cancelled_by = auth.uid(), cancelled_at = now(), updated_at = now(), updated_by = auth.uid()
+   where id = v_loan.id;
+
+  -- Una solicitud de desembolso pendiente deja de tener sentido.
+  update lending.approvals set status = 'rejected', decided_by = auth.uid(), decided_at = now(),
+                               reason = 'Préstamo cancelado'
+   where org_id = p_org_id and action = 'disburse' and target_id = v_loan.id and status = 'pending';
+
+  v_result := jsonb_build_object('loan_id', v_loan.id, 'code', v_loan.code, 'status', 'cancelled', 'cancel_kind', 'cancelled', 'replayed', false);
+  perform lending.audit(p_org_id, 'cancel_loan', 'loans', v_loan.id,
+    jsonb_build_object('status', v_loan.status),
+    jsonb_build_object('status', 'cancelled', 'cancel_kind', 'cancelled', 'code', v_loan.code, 'reason', v_reason));
+  perform lending.idem_end(p_org_id, p_idempotency_key, 'cancel_loan', v_result);
+  return v_result;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Desembolso
+-- ---------------------------------------------------------------------------
+
+-- Vista previa sin efectos: asiento, caja antes y después, qué exige (motivo,
+-- aprobación de otra persona) y cualquier problema que el desembolso encontraría.
+create or replace function lending_api.preview_disbursement(
+  p_org_id        uuid,
+  p_loan_id       uuid,
+  p_disbursed_on  date default null
+)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_loan lending.loans;
+  v_date date;
+  v_plan jsonb;
+  v_gate record;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin']);
+  perform lending.assert_org_active(p_org_id);
+
+  select * into v_loan from lending.loans l where l.id = p_loan_id and l.org_id = p_org_id;
+  if not found then
+    perform lending.fail('LND006', 'El préstamo no existe en esta organización.');
+  end if;
+  v_date := coalesce(p_disbursed_on, lending.org_today(p_org_id));
+  v_gate := lending.disbursement_gate(v_loan);
+  v_plan := lending.disbursement_plan(v_loan, v_date, not (v_gate.dual and v_gate.big and v_gate.approval_status is distinct from 'approved'));
+
+  return v_plan || jsonb_build_object(
+    'client_name', (select c.full_name from lending.clients c where c.id = v_loan.client_id),
+    'dual_control', v_gate.dual,
+    'threshold', v_gate.threshold::text,
+    'above_threshold', v_gate.big,
+    'requires_reason', v_gate.big and not v_gate.dual,
+    'requires_approval', v_gate.dual and v_gate.big and v_gate.approval_status is distinct from 'approved',
+    'approval_id', v_gate.approval_id,
+    'approval_status', v_gate.approval_status);
+end;
+$$;
+
+create or replace function lending_api.disburse_loan(
+  p_org_id            uuid,
+  p_idempotency_key   uuid,
+  p_loan_id           uuid,
+  p_disbursed_on      date,
+  p_method            text default 'cash',
+  p_reference         text default null,
+  p_reason            text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_prev jsonb;
+  v_loan lending.loans;
+  v_gate record;
+  v_plan jsonb;
+  v_ref text := nullif(btrim(coalesce(p_reference, '')), '');
+  v_reason text := nullif(btrim(coalesce(p_reason, '')), '');
+  v_self boolean := false;
+  v_appr uuid;
+  v_client_name text;
+  v_lines jsonb;
+  v_entry jsonb;
+  v_cash_out numeric;
+  v_result jsonb;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin']);
+  perform lending.assert_aal2(p_org_id);
+  perform lending.assert_org_active(p_org_id);
+  v_prev := lending.idem_begin(p_org_id, p_idempotency_key, 'disburse_loan');
+  if v_prev is not null then
+    return v_prev || jsonb_build_object('replayed', true);
+  end if;
+
+  if p_method is null or p_method not in ('cash', 'transfer', 'deposit', 'other') then
+    perform lending.fail('LND006', 'El método debe ser efectivo, transferencia, depósito u otro.');
+  end if;
+  if v_ref is not null and char_length(v_ref) > 120 then
+    perform lending.fail('LND006', 'La referencia admite hasta 120 caracteres.');
+  end if;
+  if v_reason is not null and char_length(v_reason) > 500 then
+    perform lending.fail('LND006', 'El motivo admite hasta 500 caracteres.');
+  end if;
+  if not exists (select 1 from lending.loans l where l.id = p_loan_id and l.org_id = p_org_id) then
+    perform lending.fail('LND006', 'El préstamo no existe en esta organización.');
+  end if;
+
+  -- Toda escritura que toca la caja serializa por organización (antes de leer el préstamo).
+  perform lending.lock_cash(p_org_id);
+  select * into v_loan from lending.loans l where l.id = p_loan_id and l.org_id = p_org_id for update;
+  v_gate := lending.disbursement_gate(v_loan);
+
+  -- Doble control + monto desde el umbral: se solicita la aprobación de otra persona.
+  if v_gate.dual and v_gate.big and v_gate.approval_status is distinct from 'approved' then
+    v_plan := lending.disbursement_plan(v_loan, p_disbursed_on, false);
+    if not (v_plan ->> 'ok')::boolean then
+      perform lending.fail(v_plan ->> 'problem_code', v_plan ->> 'problem');
+    end if;
+    if v_gate.approval_status = 'pending' then
+      v_appr := v_gate.approval_id;
+      v_result := jsonb_build_object('loan_id', v_loan.id, 'code', v_loan.code, 'disbursed', false,
+                                     'status', 'approval_pending', 'approval_id', v_appr, 'replayed', false);
+    else
+      insert into lending.approvals (org_id, action, target_id, payload, status, requested_by, created_by)
+      values (p_org_id, 'disburse', v_loan.id,
+              jsonb_build_object('loan_code', v_loan.code, 'principal', v_loan.principal::text, 'disbursed_on', p_disbursed_on,
+                                 'method', p_method, 'reference', v_ref, 'reason', v_reason),
+              'pending', auth.uid(), auth.uid())
+      returning id into v_appr;
+      perform lending.audit(p_org_id, 'request_disbursement_approval', 'approvals', v_appr, null,
+        jsonb_build_object('loan', v_loan.code, 'principal', v_loan.principal::text, 'reason', v_reason));
+      v_result := jsonb_build_object('loan_id', v_loan.id, 'code', v_loan.code, 'disbursed', false,
+                                     'status', 'approval_requested', 'approval_id', v_appr, 'replayed', false);
+    end if;
+    perform lending.idem_end(p_org_id, p_idempotency_key, 'disburse_loan', v_result);
+    return v_result;
+  end if;
+
+  v_plan := lending.disbursement_plan(v_loan, p_disbursed_on, true);
+  if not (v_plan ->> 'ok')::boolean then
+    perform lending.fail(v_plan ->> 'problem_code', v_plan ->> 'problem');
+  end if;
+
+  if v_gate.big and not v_gate.dual then
+    -- Un solo operador: motivo obligatorio y auto-aprobación registrada (7.2 punto 5).
+    v_reason := lending.require_reason(p_reason, format('desembolsar $%s o más', v_gate.threshold));
+    v_self := true;
+  elsif v_gate.big and v_gate.dual then
+    v_appr := v_gate.approval_id;
+  end if;
+
+  v_cash_out := (v_plan ->> 'cash_out')::numeric;
+  select c.full_name into v_client_name from lending.clients c where c.id = v_loan.client_id;
+
+  v_lines := jsonb_build_array(
+    jsonb_build_object('account', '1200', 'debit', v_loan.principal, 'loan_id', v_loan.id, 'client_id', v_loan.client_id),
+    jsonb_build_object('account', '1100', 'credit', v_cash_out)
+  );
+  if v_loan.origination_fee > 0 then
+    v_lines := v_lines || jsonb_build_array(
+      jsonb_build_object('account', '4200', 'credit', v_loan.origination_fee, 'loan_id', v_loan.id, 'client_id', v_loan.client_id));
+  end if;
+
+  -- post_entry valida período cerrado, balance y caja >= 0 (LND011 / LND015 / LND001).
+  v_entry := lending.post_entry(
+    p_org_id, p_disbursed_on,
+    'Desembolso ' || v_loan.code || ' — ' || v_client_name,
+    'disbursement', v_loan.id, v_lines);
+
+  update lending.loans set status = 'active', disbursed_by = auth.uid(), disbursed_on = p_disbursed_on,
+                           disbursement_entry_id = (v_entry ->> 'id')::uuid,
+                           disbursement_method = p_method, disbursement_reference = v_ref,
+                           updated_at = now(), updated_by = auth.uid()
+   where id = v_loan.id;
+
+  v_result := jsonb_build_object(
+    'loan_id', v_loan.id,
+    'code', v_loan.code,
+    'disbursed', true,
+    'status', 'active',
+    'disbursed_on', p_disbursed_on,
+    'principal', v_loan.principal::text,
+    'fee', v_loan.origination_fee::text,
+    'cash_out', round(v_cash_out, 2)::text,
+    'entry_id', v_entry -> 'id',
+    'entry_number', (v_entry ->> 'number')::bigint,
+    'cash_balance', round(lending.balance_as_of(p_org_id, '1100', null, null, 1), 2)::text,
+    'self_approved', v_self,
+    'replayed', false);
+
+  perform lending.audit(p_org_id, 'disburse_loan', 'loans', v_loan.id,
+    jsonb_build_object('status', 'approved'),
+    jsonb_build_object('status', 'active', 'code', v_loan.code, 'disbursed_on', p_disbursed_on,
+                       'principal', v_loan.principal::text, 'fee', v_loan.origination_fee::text,
+                       'cash_out', round(v_cash_out, 2)::text, 'method', p_method,
+                       'entry_number', (v_entry ->> 'number')::bigint,
+                       'reason', v_reason, 'self_approved', v_self, 'approval_id', v_appr));
+  perform lending.idem_end(p_org_id, p_idempotency_key, 'disburse_loan', v_result);
+  return v_result;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- decide_approval (F3: solo desembolsos; F4 suma las demás acciones)
+-- ---------------------------------------------------------------------------
+create or replace function lending_api.decide_approval(
+  p_org_id            uuid,
+  p_idempotency_key   uuid,
+  p_approval_id       uuid,
+  p_approve           boolean,
+  p_reason            text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_prev jsonb;
+  v_appr lending.approvals;
+  v_loan lending.loans;
+  v_dual boolean;
+  v_reason text := nullif(btrim(coalesce(p_reason, '')), '');
+  v_self boolean;
+  v_result jsonb;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin']);
+  perform lending.assert_aal2(p_org_id);
+  perform lending.assert_org_active(p_org_id);
+  v_prev := lending.idem_begin(p_org_id, p_idempotency_key, 'decide_approval');
+  if v_prev is not null then
+    return v_prev || jsonb_build_object('replayed', true);
+  end if;
+  if p_approve is null then
+    perform lending.fail('LND006', 'Indica si apruebas o rechazas.');
+  end if;
+  if v_reason is not null and char_length(v_reason) > 500 then
+    perform lending.fail('LND006', 'El motivo admite hasta 500 caracteres.');
+  end if;
+  if not p_approve then
+    v_reason := lending.require_reason(p_reason, 'rechazar la aprobación');
+  end if;
+
+  select * into v_appr from lending.approvals a where a.id = p_approval_id and a.org_id = p_org_id for update;
+  if not found then
+    perform lending.fail('LND006', 'La aprobación no existe en esta organización.');
+  end if;
+  if v_appr.status <> 'pending' then
+    perform lending.fail('LND006', format('Esa aprobación ya fue decidida (%s).', v_appr.status));
+  end if;
+  if v_appr.action <> 'disburse' then
+    perform lending.fail('LND006', 'Este tipo de aprobación todavía no está disponible.');
+  end if;
+
+  v_dual := coalesce((select (o.settings ->> 'dual_control')::boolean from lending.organizations o where o.id = p_org_id), false);
+  v_self := v_appr.requested_by is not distinct from auth.uid();
+  if v_dual and v_self then
+    perform lending.fail('LND016', 'Con doble control activo, la aprobación debe decidirla otra persona distinta de quien la solicitó.');
+  end if;
+
+  if p_approve then
+    select * into v_loan from lending.loans l where l.id = v_appr.target_id and l.org_id = p_org_id;
+    if not found or v_loan.status <> 'approved' then
+      perform lending.fail('LND006', 'El préstamo ya no está en estado aprobado: esta solicitud no se puede aprobar.');
+    end if;
+  end if;
+
+  update lending.approvals set status = case when p_approve then 'approved' else 'rejected' end,
+                               decided_by = auth.uid(), decided_at = now(), reason = v_reason
+   where id = v_appr.id;
+
+  v_result := jsonb_build_object('approval_id', v_appr.id, 'status', case when p_approve then 'approved' else 'rejected' end,
+                                 'self_approved', v_self, 'replayed', false);
+  perform lending.audit(p_org_id, 'decide_approval', 'approvals', v_appr.id,
+    jsonb_build_object('status', 'pending'),
+    jsonb_build_object('status', case when p_approve then 'approved' else 'rejected' end, 'action', v_appr.action,
+                       'target_id', v_appr.target_id, 'reason', v_reason, 'self_approved', v_self));
+  perform lending.idem_end(p_org_id, p_idempotency_key, 'decide_approval', v_result);
+  return v_result;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- loan_position (lectura): la misma función que usarán el recibo, la cobranza y
+-- los reportes (6.5).
+-- ---------------------------------------------------------------------------
+create or replace function lending_api.loan_position(
+  p_org_id   uuid,
+  p_loan_id  uuid,
+  p_as_of    date default null
+)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_as_of date;
+  v_today date;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin', 'officer', 'cashier', 'auditor']);
+  perform lending.assert_org_active(p_org_id);
+  v_today := lending.org_today(p_org_id);
+  v_as_of := coalesce(p_as_of, v_today);
+  if v_as_of < v_today - 3660 or v_as_of > v_today + 3660 then
+    perform lending.fail('LND006', 'La fecha de consulta no es razonable.');
+  end if;
+  if not exists (select 1 from lending.loans l where l.id = p_loan_id and l.org_id = p_org_id) then
+    perform lending.fail('LND006', 'El préstamo no existe en esta organización.');
+  end if;
+  return lending.loan_position_calc(p_loan_id, v_as_of);
+end;
+$$;
+
+-- Resumen de cartera para Inicio (los totales se calculan aquí, no en la app).
+create or replace function lending_api.portfolio_summary(p_org_id uuid)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_row record;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin', 'officer', 'cashier', 'auditor']);
+  perform lending.assert_org_active(p_org_id);
+
+  select
+    count(*) filter (where v.status = 'active') as active_loans,
+    coalesce(sum(v.principal_outstanding) filter (where v.status = 'active'), 0) as principal_outstanding,
+    count(*) filter (where v.status = 'active' and v.days_past_due > 0) as loans_in_arrears,
+    count(*) filter (where v.status = 'draft') as drafts,
+    count(*) filter (where v.status = 'pending_approval') as pending_approval,
+    count(*) filter (where v.status = 'approved') as awaiting_disbursement
+  into v_row
+  from lending_api.v_loans v
+  where v.org_id = p_org_id;
+
+  return jsonb_build_object(
+    'active_loans', v_row.active_loans,
+    'principal_outstanding', round(v_row.principal_outstanding, 2)::text,
+    'loans_in_arrears', v_row.loans_in_arrears,
+    'drafts', v_row.drafts,
+    'pending_approval', v_row.pending_approval,
+    'awaiting_disbursement', v_row.awaiting_disbursement);
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Permisos
+-- ---------------------------------------------------------------------------
+revoke all on function lending.disbursement_gate(lending.loans) from public, anon, authenticated;
+
+revoke all on function lending_api.create_loan(uuid, uuid, uuid, uuid, jsonb) from public, anon, authenticated;
+revoke all on function lending_api.submit_loan(uuid, uuid, uuid) from public, anon, authenticated;
+revoke all on function lending_api.approve_loan(uuid, uuid, uuid, text) from public, anon, authenticated;
+revoke all on function lending_api.reject_loan(uuid, uuid, uuid, text) from public, anon, authenticated;
+revoke all on function lending_api.cancel_loan(uuid, uuid, uuid, text) from public, anon, authenticated;
+revoke all on function lending_api.preview_disbursement(uuid, uuid, date) from public, anon, authenticated;
+revoke all on function lending_api.disburse_loan(uuid, uuid, uuid, date, text, text, text) from public, anon, authenticated;
+revoke all on function lending_api.decide_approval(uuid, uuid, uuid, boolean, text) from public, anon, authenticated;
+revoke all on function lending_api.loan_position(uuid, uuid, date) from public, anon, authenticated;
+revoke all on function lending_api.portfolio_summary(uuid) from public, anon, authenticated;
+
+grant execute on function lending_api.create_loan(uuid, uuid, uuid, uuid, jsonb) to authenticated;
+grant execute on function lending_api.submit_loan(uuid, uuid, uuid) to authenticated;
+grant execute on function lending_api.approve_loan(uuid, uuid, uuid, text) to authenticated;
+grant execute on function lending_api.reject_loan(uuid, uuid, uuid, text) to authenticated;
+grant execute on function lending_api.cancel_loan(uuid, uuid, uuid, text) to authenticated;
+grant execute on function lending_api.preview_disbursement(uuid, uuid, date) to authenticated;
+grant execute on function lending_api.disburse_loan(uuid, uuid, uuid, date, text, text, text) to authenticated;
+grant execute on function lending_api.decide_approval(uuid, uuid, uuid, boolean, text) to authenticated;
+grant execute on function lending_api.loan_position(uuid, uuid, date) to authenticated;
+grant execute on function lending_api.portfolio_summary(uuid) to authenticated;
