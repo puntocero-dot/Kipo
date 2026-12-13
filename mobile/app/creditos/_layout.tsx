@@ -1,6 +1,7 @@
 import { Stack } from 'expo-router';
 import React from 'react';
 import { ActivityIndicator, Text, View } from 'react-native';
+import { LendingNav } from '../../src/lending/components/LendingNav';
 import { LendingProviders } from '../../src/lending/state/LendingProviders';
 import { isSupabaseConfigured } from '../../src/platform/supabase';
 import { useSession } from '../../src/platform/session';
@@ -33,6 +34,7 @@ export default function CreditosLayout() {
 
   return (
     <LendingProviders>
+      <View style={{ flex: 1 }}>
       <Stack
         screenOptions={{
           headerStyle: { backgroundColor: colors.page },
@@ -43,7 +45,18 @@ export default function CreditosLayout() {
         }}
       >
         <Stack.Screen name="index" options={{ title: 'Kipo Créditos' }} />
+        <Stack.Screen name="clientes/index" options={{ title: 'Clientes' }} />
+        <Stack.Screen name="clientes/nuevo" options={{ title: 'Nuevo cliente' }} />
+        <Stack.Screen name="clientes/editar" options={{ title: 'Editar cliente' }} />
+        <Stack.Screen name="clientes/[id]" options={{ title: 'Cliente' }} />
+        <Stack.Screen name="mas" options={{ title: 'Más' }} />
+        <Stack.Screen name="planes/index" options={{ title: 'Planes de pago' }} />
+        <Stack.Screen name="planes/form" options={{ title: 'Plan de pago' }} />
+        <Stack.Screen name="tasas" options={{ title: 'Tasas máximas' }} />
+        <Stack.Screen name="simulador" options={{ title: 'Simulador' }} />
       </Stack>
+      <LendingNav />
+      </View>
     </LendingProviders>
   );
 }

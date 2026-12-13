@@ -4,7 +4,7 @@ begin;
 create extension if not exists pgtap with schema extensions;
 set search_path = public, extensions;
 
-select plan(24);
+select plan(25);
 
 -- Esquemas
 select has_schema('lending', 'existe el esquema lending');
@@ -87,8 +87,14 @@ select is(
 -- Triggers genéricos adjuntos
 select is(
   (select count(*)::int from pg_trigger g join pg_class c on c.oid = g.tgrelid join pg_namespace n on n.oid = c.relnamespace
-    where n.nspname = 'lending' and g.tgname = 'trg_audit' and not g.tgisinternal),
-  6, 'el trigger de bitácora está en las 6 tablas de F0 (todas menos audit_log)');
+    where n.nspname = 'lending' and g.tgname = 'trg_audit' and not g.tgisinternal
+      and c.relname in ('organizations', 'members', 'invitations', 'counters', 'idempotency', 'approvals')),
+  6, 'el trigger de bitácora está en las 6 tablas de F0');
+select is(
+  (select count(*)::int from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = 'lending' and c.relkind = 'r' and c.relname not in ('audit_log', 'org_creators')
+      and not exists (select 1 from pg_trigger g where g.tgrelid = c.oid and g.tgname = 'trg_audit' and not g.tgisinternal)),
+  0, 'el trigger de bitácora está en toda tabla de lending salvo audit_log y org_creators (lista manual del SQL Editor)');
 select is(
   (select count(*)::int from pg_trigger g join pg_class c on c.oid = g.tgrelid
     where c.relname = 'audit_log' and g.tgname like 'trg_immutable%'),

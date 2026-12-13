@@ -7,7 +7,7 @@
 -- Es lo que se aplica en un proyecto Supabase nuevo al separar el módulo
 -- (docs/creditos/PLAN.md, sección 3.5).
 --
--- Fases incluidas: F0 (0028, 0029, 0030).
+-- Fases incluidas: F0 (0028, 0029, 0030), F1 (0031 a 0035).
 
 -- ===== 0028_lending_foundation.sql =====
 -- Kipo Créditos — F0: cimientos (docs/creditos/PLAN.md, secciones 3, 4.1 y 7).
@@ -1153,3 +1153,2093 @@ $$;
 
 revoke all on function lending_api.create_organization(text, uuid, text, text, text, text, text) from public, anon, authenticated;
 grant execute on function lending_api.create_organization(text, uuid, text, text, text, text, text) to authenticated;
+
+-- ===== 0031_lending_clients.sql =====
+-- Kipo Créditos — F1: clientes (docs/creditos/PLAN.md, secciones 4.2 y 7).
+--
+-- Tablas de `lending`: clients, client_identities, client_references,
+-- client_documents. Todas con org_id, RLS (solo SELECT), bitácora genérica y
+-- sin permisos de escritura directa para `authenticated`.
+--
+-- Datos personales (PLAN 7.2 punto 10):
+--   * El número de documento vive SOLO en `client_identities`, que solo leen
+--     owner/admin/officer (política RLS). El hash (sha256 del número
+--     normalizado) sirve para búsqueda y unicidad y tampoco sale por vistas.
+--   * `clients.doc_type` y `clients.doc_masked` guardan el documento
+--     ENMASCARADO (últimos 4 caracteres) para que cajero y auditor puedan ver
+--     "qué tipo y cómo termina" sin recibir nunca el número completo.
+--   * `client_documents` (metadatos de archivos KYC) también solo para
+--     owner/admin/officer; los archivos van al bucket privado `lending-kyc`
+--     (0035).
+--   * La bitácora genérica NO guarda doc_number ni doc_number_hash (se
+--     redefine lending.audit_trigger para quitarlos), de modo que el auditor
+--     que lee la bitácora tampoco los recibe.
+--
+-- Requiere 0028–0030. Idempotente.
+
+-- ---------------------------------------------------------------------------
+-- Bitácora genérica: no registrar el número de documento ni su hash.
+-- ---------------------------------------------------------------------------
+create or replace function lending.audit_trigger()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_row jsonb;
+  v_before jsonb;
+  v_after jsonb;
+  v_org uuid;
+  v_id uuid;
+begin
+  if tg_op = 'DELETE' then
+    v_row := to_jsonb(old);
+  else
+    v_row := to_jsonb(new);
+  end if;
+
+  v_org := coalesce(
+    nullif(v_row ->> 'org_id', ''),
+    case when tg_table_name = 'organizations' then v_row ->> 'id' end
+  )::uuid;
+  v_id := coalesce(nullif(v_row ->> 'id', ''), nullif(v_row ->> 'key', ''), nullif(v_row ->> 'client_id', ''))::uuid;
+
+  -- Secretos y datos personales que nunca deben quedar en la bitácora.
+  if tg_op <> 'INSERT' then
+    v_before := to_jsonb(old) - 'code' - 'result' - 'doc_number' - 'doc_number_hash';
+  end if;
+  if tg_op <> 'DELETE' then
+    v_after := to_jsonb(new) - 'code' - 'result' - 'doc_number' - 'doc_number_hash';
+  end if;
+
+  insert into lending.audit_log (org_id, actor, action, entity, entity_id, before, after, ip)
+  values (v_org, auth.uid(), lower(tg_op), tg_table_name, v_id, v_before, v_after, lending.request_ip());
+
+  if tg_op = 'DELETE' then return old; end if;
+  return new;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Normalización y enmascarado de documentos
+-- ---------------------------------------------------------------------------
+
+-- "01234567-8" -> "012345678"; solo letras y dígitos, en mayúsculas.
+create or replace function lending.normalize_doc(p_doc text)
+returns text
+language sql
+immutable
+security definer
+set search_path = ''
+as $$
+  select upper(regexp_replace(coalesce(p_doc, ''), '[^A-Za-z0-9]', '', 'g'));
+$$;
+
+-- sha256 hexadecimal del número normalizado (función nativa sha256(), sin pgcrypto).
+create or replace function lending.doc_hash(p_doc text)
+returns text
+language sql
+immutable
+security definer
+set search_path = ''
+as $$
+  select encode(sha256(convert_to(lending.normalize_doc(p_doc), 'UTF8')), 'hex');
+$$;
+
+-- Deja visibles solo los últimos 4 caracteres: "012345678" -> "*****5678".
+create or replace function lending.mask_doc(p_doc text)
+returns text
+language sql
+immutable
+security definer
+set search_path = ''
+as $$
+  select case
+    when lending.normalize_doc(p_doc) = '' then null
+    when char_length(lending.normalize_doc(p_doc)) <= 4 then repeat('*', char_length(lending.normalize_doc(p_doc)))
+    else repeat('*', char_length(lending.normalize_doc(p_doc)) - 4) || right(lending.normalize_doc(p_doc), 4)
+  end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Tablas
+-- ---------------------------------------------------------------------------
+
+create table if not exists lending.clients (
+  id             uuid primary key default gen_random_uuid(),
+  org_id         uuid not null references lending.organizations(id) on delete restrict,
+  code           text not null,
+  full_name      text not null check (char_length(btrim(full_name)) between 2 and 160),
+  phone          text check (phone is null or char_length(phone) <= 30),
+  email          text check (email is null or char_length(email) <= 160),
+  address        text check (address is null or char_length(address) <= 300),
+  city           text check (city is null or char_length(city) <= 80),
+  birth_date     date,
+  occupation     text check (occupation is null or char_length(occupation) <= 120),
+  employer       text check (employer is null or char_length(employer) <= 120),
+  monthly_income numeric(14,2) check (monthly_income is null or monthly_income >= 0),
+  status         text not null default 'active' check (status in ('active', 'blocked', 'archived')),
+  notes          text check (notes is null or char_length(notes) <= 2000),
+  risk_level     text check (risk_level is null or risk_level in ('low', 'medium', 'high')),
+  -- Documento ENMASCARADO (visible para todos los roles). El número completo
+  -- está en client_identities.
+  doc_type       text check (doc_type is null or doc_type in ('DUI', 'NIT', 'PASAPORTE', 'OTRO')),
+  doc_masked     text,
+  created_at     timestamptz not null default now(),
+  created_by     uuid,
+  updated_at     timestamptz not null default now(),
+  updated_by     uuid,
+  unique (org_id, code)
+);
+create index if not exists idx_lending_clients_org_name on lending.clients (org_id, lower(full_name));
+create index if not exists idx_lending_clients_org_status on lending.clients (org_id, status);
+
+create table if not exists lending.client_identities (
+  client_id       uuid primary key references lending.clients(id) on delete restrict,
+  org_id          uuid not null references lending.organizations(id) on delete restrict,
+  doc_type        text not null check (doc_type in ('DUI', 'NIT', 'PASAPORTE', 'OTRO')),
+  doc_number      text not null check (char_length(doc_number) between 4 and 40),
+  doc_number_hash text not null check (doc_number_hash ~ '^[0-9a-f]{64}$'),
+  created_at      timestamptz not null default now(),
+  created_by      uuid,
+  updated_at      timestamptz not null default now(),
+  updated_by      uuid,
+  unique (org_id, doc_type, doc_number_hash)
+);
+create index if not exists idx_lending_identities_org on lending.client_identities (org_id);
+
+create table if not exists lending.client_references (
+  id           uuid primary key default gen_random_uuid(),
+  org_id       uuid not null references lending.organizations(id) on delete restrict,
+  client_id    uuid not null references lending.clients(id) on delete restrict,
+  name         text not null check (char_length(btrim(name)) between 2 and 120),
+  phone        text check (phone is null or char_length(phone) <= 30),
+  relationship text check (relationship is null or char_length(relationship) <= 60),
+  created_at   timestamptz not null default now(),
+  created_by   uuid
+);
+create index if not exists idx_lending_references_client on lending.client_references (org_id, client_id);
+
+create table if not exists lending.client_documents (
+  id           uuid primary key default gen_random_uuid(),
+  org_id       uuid not null references lending.organizations(id) on delete restrict,
+  client_id    uuid not null references lending.clients(id) on delete restrict,
+  kind         text not null check (kind in ('id_front', 'id_back', 'proof_income', 'contract', 'other')),
+  storage_path text not null check (char_length(storage_path) between 10 and 300),
+  mime         text not null check (mime in ('image/jpeg', 'image/png', 'image/webp', 'application/pdf')),
+  size_bytes   bigint not null check (size_bytes > 0 and size_bytes <= 10485760),
+  created_at   timestamptz not null default now(),
+  created_by   uuid,
+  unique (org_id, storage_path)
+);
+create index if not exists idx_lending_documents_client on lending.client_documents (org_id, client_id);
+
+-- Bitácora genérica
+do $$
+declare
+  t text;
+begin
+  foreach t in array array['clients', 'client_identities', 'client_references', 'client_documents']
+  loop
+    execute format('drop trigger if exists trg_audit on lending.%I', t);
+    execute format(
+      'create trigger trg_audit after insert or update or delete on lending.%I for each row execute function lending.audit_trigger()',
+      t
+    );
+  end loop;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- RLS
+-- ---------------------------------------------------------------------------
+alter table lending.clients            enable row level security;
+alter table lending.client_identities  enable row level security;
+alter table lending.client_references  enable row level security;
+alter table lending.client_documents   enable row level security;
+
+-- Clientes y referencias: todos los miembros de la organización.
+drop policy if exists clients_select on lending.clients;
+create policy clients_select on lending.clients
+  for select to authenticated using (org_id in (select lending.my_org_ids()));
+
+drop policy if exists client_references_select on lending.client_references;
+create policy client_references_select on lending.client_references
+  for select to authenticated using (org_id in (select lending.my_org_ids()));
+
+-- Identidad (número completo) y documentos KYC: solo roles con permiso de
+-- identidad (matriz 7.1). Cajero y auditor no reciben filas.
+drop policy if exists client_identities_select on lending.client_identities;
+create policy client_identities_select on lending.client_identities
+  for select to authenticated using (lending.has_role(org_id, array['owner', 'admin', 'officer']));
+
+drop policy if exists client_documents_select on lending.client_documents;
+create policy client_documents_select on lending.client_documents
+  for select to authenticated using (lending.has_role(org_id, array['owner', 'admin', 'officer']));
+
+-- ---------------------------------------------------------------------------
+-- Permisos (mismo patrón que 0028: solo SELECT para authenticated)
+-- ---------------------------------------------------------------------------
+revoke all on lending.clients, lending.client_identities, lending.client_references, lending.client_documents
+  from public, anon, authenticated;
+grant select on lending.clients, lending.client_identities, lending.client_references, lending.client_documents
+  to authenticated;
+
+revoke all on function lending.normalize_doc(text), lending.doc_hash(text), lending.mask_doc(text),
+  lending.audit_trigger()
+  from public, anon, authenticated;
+
+-- ===== 0032_lending_calculations.sql =====
+-- Kipo Créditos — F1: funciones de cálculo financiero (docs/creditos/PLAN.md, sección 6).
+--
+-- Una sola implementación, todo en `numeric` (nunca float). La app no
+-- recalcula nada: pide `lending_api.preview_schedule` (0034).
+--
+--   periods_per_year(frecuencia)        períodos por año (6.1)
+--   due_dates(primera, frecuencia, n)   fechas de vencimiento (6.2)
+--   compute_schedule(...)               tabla de pagos francés/alemán/flat (6.3)
+--   irr_per_period(flujos)              TIR por período: Newton + bisección (6.4)
+--   effective_annual_rate(flujos, ppy)  TEA = (1 + tir)^ppy - 1
+--   loan_terms_calc(...)                comisión + calendario + totales + TEA
+--
+-- Redondeo (PLAN 2.6): round(x, 2) mitad hacia arriba, por componente y por
+-- cuota; la última cuota absorbe el residuo.
+--
+-- Convenciones: tasas como fracción decimal (0.36 = 36 %); comisión de
+-- apertura como porcentaje (2.5 = 2.5 %). Los montos salen como texto con
+-- 2 decimales ("184.60").
+-- Estas funciones son internas: `authenticated` NO puede ejecutarlas; solo
+-- las RPC (security definer) de lending_api.
+--
+-- Requiere 0028. Idempotente.
+
+-- ---------------------------------------------------------------------------
+-- 6.1 Períodos por año
+-- ---------------------------------------------------------------------------
+create or replace function lending.periods_per_year(p_frequency text)
+returns int
+language sql
+immutable
+security definer
+set search_path = ''
+as $$
+  select case p_frequency
+    when 'weekly' then 52
+    when 'biweekly' then 26
+    when 'semimonthly' then 24
+    when 'monthly' then 12
+  end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- 6.2 Fechas de vencimiento
+-- ---------------------------------------------------------------------------
+-- monthly: mismo día del mes (si no existe, el último día del mes; el día se
+--   toma siempre de la primera fecha, no de la anterior).
+-- weekly / biweekly: +7 / +14 días.
+-- semimonthly: días 15 y último de cada mes; la primera fecha debe ser una de
+--   las dos. No se mueven vencimientos por fin de semana o feriado.
+create or replace function lending.due_dates(p_first date, p_frequency text, p_n int)
+returns date[]
+language plpgsql
+immutable
+security definer
+set search_path = ''
+as $$
+declare
+  v_out date[] := array[]::date[];
+  v_first_day int;
+  v_month_start date;
+  v_eom date;
+  v_cur date;
+  k int;
+begin
+  if p_first is null or p_n is null or p_n < 1 then
+    perform lending.fail('LND006', 'Fecha de primera cuota o número de cuotas inválidos.');
+  end if;
+
+  if p_frequency = 'weekly' then
+    for k in 0 .. p_n - 1 loop
+      v_out := v_out || (p_first + 7 * k);
+    end loop;
+  elsif p_frequency = 'biweekly' then
+    for k in 0 .. p_n - 1 loop
+      v_out := v_out || (p_first + 14 * k);
+    end loop;
+  elsif p_frequency = 'monthly' then
+    v_first_day := extract(day from p_first)::int;
+    for k in 0 .. p_n - 1 loop
+      v_month_start := (date_trunc('month', p_first)::date + (k * interval '1 month'))::date;
+      v_eom := (v_month_start + interval '1 month' - interval '1 day')::date;
+      v_out := v_out || least(v_month_start + (v_first_day - 1), v_eom);
+    end loop;
+  elsif p_frequency = 'semimonthly' then
+    v_eom := (date_trunc('month', p_first)::date + interval '1 month' - interval '1 day')::date;
+    if extract(day from p_first)::int <> 15 and p_first <> v_eom then
+      perform lending.fail('LND006', 'En frecuencia bimensual la primera cuota debe vencer el día 15 o el último día del mes.');
+    end if;
+    v_cur := p_first;
+    v_out := array[v_cur];
+    for k in 1 .. p_n - 1 loop
+      if extract(day from v_cur)::int = 15 then
+        v_cur := (date_trunc('month', v_cur)::date + interval '1 month' - interval '1 day')::date;
+      else
+        v_cur := (date_trunc('month', v_cur)::date + interval '1 month' + interval '14 days')::date;
+      end if;
+      v_out := v_out || v_cur;
+    end loop;
+  else
+    perform lending.fail('LND006', 'Frecuencia desconocida.');
+  end if;
+  return v_out;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- 6.3 Tabla de amortización
+-- ---------------------------------------------------------------------------
+-- p_principal es el capital sobre el que se calculan las cuotas (en
+-- comisión "financiada" ya incluye la comisión).
+create or replace function lending.compute_schedule(
+  p_method      text,
+  p_frequency   text,
+  p_principal   numeric,
+  p_annual_rate numeric,
+  p_n           int,
+  p_first       date
+)
+returns table (
+  number    int,
+  due_date  date,
+  payment   numeric,
+  principal numeric,
+  interest  numeric,
+  balance   numeric
+)
+language plpgsql
+immutable
+security definer
+set search_path = ''
+as $$
+declare
+  v_ppy int := lending.periods_per_year(p_frequency);
+  v_i numeric;
+  v_dates date[];
+  v_payment numeric;
+  v_balance numeric := round(p_principal, 2);
+  v_interest numeric;
+  v_principal numeric;
+  v_total_interest numeric;
+  v_interest_left numeric;
+  k int;
+begin
+  if v_ppy is null then
+    perform lending.fail('LND006', 'Frecuencia desconocida.');
+  end if;
+  if p_method not in ('french', 'german', 'flat') then
+    perform lending.fail('LND006', 'Método de amortización desconocido.');
+  end if;
+  if p_principal is null or p_principal <= 0 or p_annual_rate is null or p_annual_rate < 0 or p_n is null or p_n < 1 then
+    perform lending.fail('LND006', 'Monto, tasa o plazo inválidos.');
+  end if;
+
+  v_i := p_annual_rate / v_ppy;
+  v_dates := lending.due_dates(p_first, p_frequency, p_n);
+
+  if p_method = 'french' then
+    if v_i = 0 then
+      v_payment := round(v_balance / p_n, 2);
+    else
+      v_payment := round(v_balance * v_i / (1 - 1 / power(1 + v_i, p_n)), 2);
+    end if;
+    for k in 1 .. p_n loop
+      v_interest := round(v_balance * v_i, 2);
+      if k = p_n then
+        v_principal := v_balance;                 -- la última liquida el saldo exacto
+      else
+        v_principal := v_payment - v_interest;
+        if v_principal > v_balance then v_principal := v_balance; end if;
+      end if;
+      number := k; due_date := v_dates[k];
+      principal := v_principal; interest := v_interest;
+      payment := v_principal + v_interest;
+      v_balance := v_balance - v_principal;
+      balance := v_balance;
+      return next;
+    end loop;
+
+  elsif p_method = 'german' then
+    v_principal := round(v_balance / p_n, 2);
+    for k in 1 .. p_n loop
+      v_interest := round(v_balance * v_i, 2);
+      number := k;
+      if k = p_n then
+        principal := v_balance;
+      else
+        principal := v_principal;
+      end if;
+      due_date := v_dates[k];
+      interest := v_interest;
+      payment := principal + v_interest;
+      v_balance := v_balance - principal;
+      balance := v_balance;
+      return next;
+    end loop;
+
+  else -- flat: interés total = P × i × n, repartido en partes iguales
+    v_total_interest := round(v_balance * v_i * p_n, 2);
+    v_payment := round((v_balance + v_total_interest) / p_n, 2);
+    v_interest_left := v_total_interest;
+    for k in 1 .. p_n loop
+      if k = p_n then
+        v_interest := v_interest_left;
+        v_principal := v_balance;
+      else
+        v_interest := round(v_total_interest / p_n, 2);
+        v_principal := v_payment - v_interest;
+      end if;
+      v_interest_left := v_interest_left - v_interest;
+      number := k; due_date := v_dates[k];
+      principal := v_principal; interest := v_interest;
+      payment := v_principal + v_interest;
+      v_balance := v_balance - v_principal;
+      balance := v_balance;
+      return next;
+    end loop;
+  end if;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- 6.4 TIR / TEA
+-- ---------------------------------------------------------------------------
+-- Valor presente del flujo (índice 1 = período 0) a la tasa por período r.
+create or replace function lending.npv_at(p_flows numeric[], p_rate numeric)
+returns numeric
+language plpgsql
+immutable
+security definer
+set search_path = ''
+as $$
+declare
+  v_sum numeric := 0;
+  k int;
+begin
+  for k in 1 .. coalesce(array_length(p_flows, 1), 0) loop
+    v_sum := v_sum + p_flows[k] / power(1 + p_rate, k - 1);
+  end loop;
+  return v_sum;
+end;
+$$;
+
+-- Tasa interna de retorno por período. Newton-Raphson desde 1 % y, si no
+-- converge o se sale de rango, bisección en [-0.99, 5]. Devuelve null si el
+-- flujo no cambia de signo (no hay TIR) o si no hay raíz en ese rango.
+create or replace function lending.irr_per_period(p_flows numeric[])
+returns numeric
+language plpgsql
+immutable
+security definer
+set search_path = ''
+as $$
+declare
+  v_n int := coalesce(array_length(p_flows, 1), 0);
+  v_r numeric := 0.01;
+  v_f numeric;
+  v_df numeric;
+  v_step numeric;
+  v_scale numeric := 0;
+  v_lo numeric := -0.99;
+  v_hi numeric := 5;
+  v_flo numeric;
+  v_fhi numeric;
+  v_mid numeric;
+  v_fmid numeric;
+  k int;
+  it int;
+  v_has_pos boolean := false;
+  v_has_neg boolean := false;
+begin
+  if v_n < 2 then return null; end if;
+  for k in 1 .. v_n loop
+    if p_flows[k] > 0 then v_has_pos := true; end if;
+    if p_flows[k] < 0 then v_has_neg := true; end if;
+    v_scale := v_scale + abs(p_flows[k]);
+  end loop;
+  if not (v_has_pos and v_has_neg) then return null; end if;
+
+  -- Newton-Raphson
+  for it in 1 .. 60 loop
+    v_f := 0; v_df := 0;
+    for k in 1 .. v_n loop
+      v_f := v_f + p_flows[k] / power(1 + v_r, k - 1);
+      v_df := v_df - (k - 1) * p_flows[k] / power(1 + v_r, k);
+    end loop;
+    exit when v_df = 0;
+    v_step := v_f / v_df;
+    v_r := v_r - v_step;
+    exit when v_r <= -0.99 or v_r >= 5;
+    if abs(v_step) < 0.000000000000001 then
+      if abs(lending.npv_at(p_flows, v_r)) < v_scale * 0.000000001 then
+        return v_r;
+      end if;
+      exit;
+    end if;
+  end loop;
+
+  -- Bisección de respaldo
+  v_flo := lending.npv_at(p_flows, v_lo);
+  v_fhi := lending.npv_at(p_flows, v_hi);
+  if v_flo = 0 then return v_lo; end if;
+  if v_fhi = 0 then return v_hi; end if;
+  if sign(v_flo) = sign(v_fhi) then return null; end if;
+  for it in 1 .. 300 loop
+    v_mid := (v_lo + v_hi) / 2;
+    v_fmid := lending.npv_at(p_flows, v_mid);
+    exit when v_fmid = 0 or (v_hi - v_lo) < 0.0000000000000001;
+    if sign(v_fmid) = sign(v_flo) then
+      v_lo := v_mid; v_flo := v_fmid;
+    else
+      v_hi := v_mid; v_fhi := v_fmid;
+    end if;
+  end loop;
+  return (v_lo + v_hi) / 2;
+end;
+$$;
+
+-- TEA = (1 + tir)^períodos_por_año - 1, redondeada a 8 decimales (numeric(12,8)).
+create or replace function lending.effective_annual_rate(p_flows numeric[], p_periods_per_year int)
+returns numeric
+language plpgsql
+immutable
+security definer
+set search_path = ''
+as $$
+declare
+  v_irr numeric;
+begin
+  if p_periods_per_year is null or p_periods_per_year < 1 then
+    perform lending.fail('LND006', 'Períodos por año inválidos.');
+  end if;
+  v_irr := lending.irr_per_period(p_flows);
+  if v_irr is null then return null; end if;
+  return round(power(1 + v_irr, p_periods_per_year) - 1, 8);
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Condiciones completas de un préstamo (comisión + calendario + totales + TEA)
+-- ---------------------------------------------------------------------------
+-- Comisión de apertura = round(P × pct / 100, 2), según p_fee_mode:
+--   deducted  se descuenta del desembolso; las cuotas son sobre P.
+--   upfront   el cliente la paga aparte al inicio; las cuotas son sobre P.
+--   financed  se suma al capital; las cuotas son sobre P + comisión.
+-- Flujo del cliente para la TEA: t0 = lo que realmente recibe (P - comisión
+-- en deducted/upfront; P en financed); t1..tn = -cuotas. La TIR es por
+-- período (no usa fechas reales).
+create or replace function lending.loan_terms_calc(
+  p_method      text,
+  p_frequency   text,
+  p_principal   numeric,
+  p_annual_rate numeric,
+  p_n           int,
+  p_first       date,
+  p_fee_pct     numeric default 0,
+  p_fee_mode    text default 'deducted'
+)
+returns jsonb
+language plpgsql
+immutable
+security definer
+set search_path = ''
+as $$
+declare
+  v_fee numeric;
+  v_financed numeric;
+  v_net numeric;
+  v_cash numeric;
+  v_flows numeric[];
+  v_rows jsonb := '[]'::jsonb;
+  v_total_pay numeric := 0;
+  v_total_int numeric := 0;
+  v_ppy int := lending.periods_per_year(p_frequency);
+  v_tea numeric;
+  r record;
+begin
+  if p_fee_mode not in ('deducted', 'financed', 'upfront') then
+    perform lending.fail('LND006', 'Modo de comisión desconocido.');
+  end if;
+  if p_fee_pct is null or p_fee_pct < 0 or p_fee_pct > 100 then
+    perform lending.fail('LND006', 'La comisión debe estar entre 0 y 100 %.');
+  end if;
+
+  v_fee := round(p_principal * p_fee_pct / 100, 2);
+  v_financed := case when p_fee_mode = 'financed' then p_principal + v_fee else p_principal end;
+  -- Lo que el cliente recibe neto (base de la TEA) y lo que sale de caja.
+  v_net := case when p_fee_mode = 'financed' then p_principal else p_principal - v_fee end;
+  v_cash := case when p_fee_mode = 'deducted' then p_principal - v_fee else p_principal end;
+  if v_net <= 0 then
+    perform lending.fail('LND006', 'La comisión no puede ser igual o mayor que el monto.');
+  end if;
+
+  v_flows := array[v_net];
+  for r in select * from lending.compute_schedule(p_method, p_frequency, v_financed, p_annual_rate, p_n, p_first) loop
+    v_flows := v_flows || (-r.payment);
+    v_total_pay := v_total_pay + r.payment;
+    v_total_int := v_total_int + r.interest;
+    v_rows := v_rows || jsonb_build_object(
+      'number', r.number,
+      'due_date', r.due_date,
+      'payment', r.payment::text,
+      'principal', r.principal::text,
+      'interest', r.interest::text,
+      'balance', r.balance::text
+    );
+  end loop;
+
+  v_tea := lending.effective_annual_rate(v_flows, v_ppy);
+
+  return jsonb_build_object(
+    'method', p_method,
+    'frequency', p_frequency,
+    'principal', round(p_principal, 2)::text,
+    'annual_rate', p_annual_rate::text,
+    'term_count', p_n,
+    'fee_pct', p_fee_pct::text,
+    'fee_mode', p_fee_mode,
+    'fee', v_fee::text,
+    'financed_principal', round(v_financed, 2)::text,
+    'cash_disbursed', round(v_cash, 2)::text,
+    'net_to_client', round(v_net, 2)::text,
+    'installments', v_rows,
+    'total_payments', round(v_total_pay, 2)::text,
+    'total_interest', round(v_total_int, 2)::text,
+    'total_cost', round(v_total_int + v_fee, 2)::text,
+    'effective_annual_rate', v_tea::text,
+    'periods_per_year', v_ppy
+  );
+end;
+$$;
+
+-- Solo la TEA de unas condiciones (no necesita fechas: la TIR es por período).
+create or replace function lending.terms_tea(
+  p_method      text,
+  p_frequency   text,
+  p_principal   numeric,
+  p_annual_rate numeric,
+  p_n           int,
+  p_fee_pct     numeric default 0,
+  p_fee_mode    text default 'deducted'
+)
+returns numeric
+language sql
+immutable
+security definer
+set search_path = ''
+as $$
+  select (lending.loan_terms_calc(p_method, p_frequency, p_principal, p_annual_rate, p_n,
+                                  date '2000-01-15', p_fee_pct, p_fee_mode) ->> 'effective_annual_rate')::numeric;
+$$;
+
+-- Nadie del lado de la API ejecuta estas funciones directamente.
+revoke all on function
+  lending.periods_per_year(text),
+  lending.due_dates(date, text, int),
+  lending.compute_schedule(text, text, numeric, numeric, int, date),
+  lending.npv_at(numeric[], numeric),
+  lending.irr_per_period(numeric[]),
+  lending.effective_annual_rate(numeric[], int),
+  lending.loan_terms_calc(text, text, numeric, numeric, int, date, numeric, text),
+  lending.terms_tea(text, text, numeric, numeric, int, numeric, text)
+  from public, anon, authenticated;
+
+-- ===== 0033_lending_rate_caps_plans.sql =====
+-- Kipo Créditos — F1: tasas máximas legales y planes de pago
+-- (docs/creditos/PLAN.md, secciones 4.1, 4.3, 6.11 y 7).
+--
+--   lending.legal_rate_caps  tope de TEA por segmento (BCR), con vigencia.
+--     * Sin traslapes por (org, segmento): restricción de exclusión (GiST)
+--       sobre el rango de fechas. Requiere la extensión `btree_gist`, que
+--       Supabase incluye ("create extension btree_gist" en el esquema
+--       `extensions`).
+--     * Solo anexado en la práctica: no se borra nunca y lo único que puede
+--       cambiar una fila es ACORTAR su `valid_to` (cerrar el tramo). Corregir
+--       un tope = cerrar el tramo y cargar otro (lo hace add_legal_rate_cap).
+--   lending.loan_plans       plantillas de préstamo (método, frecuencia, tasa,
+--                            comisión, límites y cláusula de mora).
+--   lending.current_cap / lending.validate_plan_cap  usadas por las RPC.
+--
+-- Tasas como fracción decimal (0.36 = 36 %); origination_fee_pct en
+-- porcentaje (2.5 = 2.5 %).
+--
+-- Requiere 0028 y 0032. Idempotente.
+
+create extension if not exists btree_gist with schema extensions;
+
+-- ---------------------------------------------------------------------------
+-- legal_rate_caps
+-- ---------------------------------------------------------------------------
+create table if not exists lending.legal_rate_caps (
+  id                         uuid primary key default gen_random_uuid(),
+  org_id                     uuid not null references lending.organizations(id) on delete restrict,
+  segment                    text not null check (segment in ('consumo', 'microcredito', 'empresa', 'vivienda', 'otro')),
+  max_effective_annual_rate  numeric(12,8) not null check (max_effective_annual_rate > 0 and max_effective_annual_rate <= 10),
+  valid_from                 date not null,
+  valid_to                   date,                -- null = sin fecha de fin (tramo abierto)
+  source                     text not null check (char_length(btrim(source)) between 3 and 300),
+  loaded_by                  uuid,
+  created_at                 timestamptz not null default now(),
+  check (valid_to is null or valid_to >= valid_from),
+  constraint legal_rate_caps_no_overlap exclude using gist (
+    org_id with =,
+    segment with =,
+    daterange(valid_from, valid_to, '[]') with &&
+  )
+);
+create index if not exists idx_lending_caps_org_segment on lending.legal_rate_caps (org_id, segment, valid_from desc);
+
+-- Protección: nunca DELETE/TRUNCATE; UPDATE solo para ACORTAR valid_to.
+create or replace function lending.guard_rate_cap()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if tg_op = 'UPDATE' then
+    if (to_jsonb(new) - 'valid_to') is distinct from (to_jsonb(old) - 'valid_to') then
+      perform lending.fail('LND012', 'Un tope legal no se edita: cierra el tramo y carga uno nuevo.');
+    end if;
+    if new.valid_to is null or (old.valid_to is not null and new.valid_to > old.valid_to) then
+      perform lending.fail('LND012', 'Un tramo de tope legal solo puede cerrarse antes, nunca extenderse.');
+    end if;
+    return new;
+  end if;
+  perform lending.fail('LND012', 'Los topes legales son de solo anexado: no se borran (cierra el tramo y carga uno nuevo).');
+  return null;
+end;
+$$;
+
+drop trigger if exists trg_guard on lending.legal_rate_caps;
+create trigger trg_guard before update or delete on lending.legal_rate_caps
+  for each row execute function lending.guard_rate_cap();
+drop trigger if exists trg_guard_truncate on lending.legal_rate_caps;
+create trigger trg_guard_truncate before truncate on lending.legal_rate_caps
+  for each statement execute function lending.guard_rate_cap();
+
+-- ---------------------------------------------------------------------------
+-- loan_plans
+-- ---------------------------------------------------------------------------
+create table if not exists lending.loan_plans (
+  id                      uuid primary key default gen_random_uuid(),
+  org_id                  uuid not null references lending.organizations(id) on delete restrict,
+  name                    text not null check (char_length(btrim(name)) between 2 and 120),
+  description             text check (description is null or char_length(description) <= 500),
+  segment                 text not null check (segment in ('consumo', 'microcredito', 'empresa', 'vivienda', 'otro')),
+  method                  text not null check (method in ('french', 'german', 'flat')),
+  frequency               text not null check (frequency in ('weekly', 'biweekly', 'semimonthly', 'monthly')),
+  annual_rate             numeric(12,8) not null check (annual_rate >= 0 and annual_rate <= 10),
+  min_amount              numeric(14,2) not null check (min_amount > 0),
+  max_amount              numeric(14,2) not null,
+  min_term                int not null check (min_term >= 1),
+  max_term                int not null check (max_term <= 520),
+  origination_fee_pct     numeric(7,4) not null default 0 check (origination_fee_pct >= 0 and origination_fee_pct <= 100),
+  origination_fee_mode    text not null default 'deducted' check (origination_fee_mode in ('deducted', 'financed', 'upfront')),
+  late_interest_annual    numeric(12,8) not null default 0 check (late_interest_annual >= 0 and late_interest_annual <= 10),
+  grace_days              int check (grace_days is null or (grace_days between 0 and 30)),
+  active                  boolean not null default true,
+  created_at              timestamptz not null default now(),
+  created_by              uuid,
+  updated_at              timestamptz not null default now(),
+  updated_by              uuid,
+  check (max_amount >= min_amount),
+  check (max_term >= min_term)
+);
+create unique index if not exists uq_lending_plans_org_name on lending.loan_plans (org_id, lower(btrim(name)));
+create index if not exists idx_lending_plans_org_active on lending.loan_plans (org_id, active);
+
+-- Bitácora genérica
+do $$
+declare
+  t text;
+begin
+  foreach t in array array['legal_rate_caps', 'loan_plans']
+  loop
+    execute format('drop trigger if exists trg_audit on lending.%I', t);
+    execute format(
+      'create trigger trg_audit after insert or update or delete on lending.%I for each row execute function lending.audit_trigger()',
+      t
+    );
+  end loop;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- RLS y permisos
+-- ---------------------------------------------------------------------------
+alter table lending.legal_rate_caps enable row level security;
+alter table lending.loan_plans      enable row level security;
+
+drop policy if exists legal_rate_caps_select on lending.legal_rate_caps;
+create policy legal_rate_caps_select on lending.legal_rate_caps
+  for select to authenticated using (org_id in (select lending.my_org_ids()));
+
+drop policy if exists loan_plans_select on lending.loan_plans;
+create policy loan_plans_select on lending.loan_plans
+  for select to authenticated using (org_id in (select lending.my_org_ids()));
+
+revoke all on lending.legal_rate_caps, lending.loan_plans from public, anon, authenticated;
+grant select on lending.legal_rate_caps, lending.loan_plans to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Auxiliares de tope legal
+-- ---------------------------------------------------------------------------
+
+-- Hoy en la zona horaria de la organización.
+create or replace function lending.org_today(p_org uuid)
+returns date
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select (now() at time zone coalesce((select o.timezone from lending.organizations o where o.id = p_org), 'UTC'))::date;
+$$;
+
+-- Tope vigente para (organización, segmento) en una fecha (hoy por defecto).
+-- Devuelve cero o una fila gracias a la exclusión de traslapes.
+create or replace function lending.current_cap(p_org uuid, p_segment text, p_as_of date default null)
+returns lending.legal_rate_caps
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select c.*
+  from lending.legal_rate_caps c
+  where c.org_id = p_org
+    and c.segment = p_segment
+    and daterange(c.valid_from, c.valid_to, '[]') @> coalesce(p_as_of, lending.org_today(p_org))
+  limit 1;
+$$;
+
+-- Valida unas condiciones contra el tope vigente de su segmento (PLAN 4.3,
+-- 6.4 y 6.11): la TEA del PEOR CASO y (TEA + sobretasa moratoria) no pueden
+-- superarlo; sin tope vigente se rechaza. Peor caso = máximo de la TEA con
+-- comisión sobre {monto mínimo, monto máximo} x {plazo mínimo, intermedio,
+-- máximo} (el plazo mínimo encarece la comisión; en flat un plazo largo sube
+-- la TEA; el redondeo a centavos añade ruido en montos chicos). Es una guarda
+-- del plan: la validación legal definitiva se repite con el monto y plazo
+-- reales al crear cada préstamo (F3). Lanza LND010; si pasa devuelve el
+-- detalle.
+create or replace function lending.validate_plan_cap(
+  p_org          uuid,
+  p_segment      text,
+  p_method       text,
+  p_frequency    text,
+  p_annual_rate  numeric,
+  p_min_amount   numeric,
+  p_max_amount   numeric,
+  p_min_term     int,
+  p_max_term     int,
+  p_fee_pct      numeric,
+  p_fee_mode     text,
+  p_late_annual  numeric
+)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_cap lending.legal_rate_caps;
+  v_worst numeric := null;
+  v_tea numeric;
+  v_amt numeric;
+  v_term int;
+begin
+  v_cap := lending.current_cap(p_org, p_segment);
+  if v_cap.id is null then
+    perform lending.fail('LND010', format('No hay un tope legal vigente cargado para el segmento "%s". Carga la tasa máxima del BCR primero.', p_segment));
+  end if;
+
+  foreach v_amt in array array[p_min_amount, p_max_amount] loop
+    foreach v_term in array array[p_min_term, (p_min_term + p_max_term) / 2, p_max_term] loop
+      v_tea := lending.terms_tea(p_method, p_frequency, v_amt, p_annual_rate, v_term, p_fee_pct, p_fee_mode);
+      if v_tea is not null and (v_worst is null or v_tea > v_worst) then v_worst := v_tea; end if;
+    end loop;
+  end loop;
+
+  if v_worst is null then
+    perform lending.fail('LND006', 'No se pudo calcular la TEA de este plan.');
+  end if;
+  if v_worst > v_cap.max_effective_annual_rate then
+    perform lending.fail('LND010', format('La TEA del plan en el peor caso (%s %%) supera el tope legal vigente (%s %%).',
+      round(v_worst * 100, 2), round(v_cap.max_effective_annual_rate * 100, 2)));
+  end if;
+  if v_worst + coalesce(p_late_annual, 0) > v_cap.max_effective_annual_rate then
+    perform lending.fail('LND010', format('La TEA del plan (%s %%) más la sobretasa moratoria (%s %%) supera el tope legal vigente (%s %%).',
+      round(v_worst * 100, 2), round(coalesce(p_late_annual, 0) * 100, 2), round(v_cap.max_effective_annual_rate * 100, 2)));
+  end if;
+
+  return jsonb_build_object(
+    'cap_id', v_cap.id,
+    'cap_rate', v_cap.max_effective_annual_rate::text,
+    'cap_valid_to', v_cap.valid_to,
+    'worst_case_tea', v_worst::text,
+    'tea_plus_late', (v_worst + coalesce(p_late_annual, 0))::text
+  );
+end;
+$$;
+
+revoke all on function
+  lending.guard_rate_cap(),
+  lending.org_today(uuid),
+  lending.current_cap(uuid, text, date),
+  lending.validate_plan_cap(uuid, text, text, text, numeric, numeric, numeric, int, int, numeric, text, numeric)
+  from public, anon, authenticated;
+
+-- ===== 0034_lending_api_clients_plans.sql =====
+-- Kipo Créditos — F1: API de clientes, tasas máximas, planes de pago y
+-- simulador (docs/creditos/PLAN.md, secciones 7 y 8).
+--
+-- Vistas de lectura (security_invoker; RLS de quien consulta):
+--   v_clients, v_client_detail, v_loan_plans, v_legal_rate_caps
+--   * v_client_detail: `doc_number` solo lo recibe owner/admin/officer (la RLS
+--     de client_identities no entrega filas al cajero ni al auditor); todos
+--     ven `doc_masked`. `documents` (archivos KYC) también solo esos tres roles.
+--
+-- RPC de escritura (security definer, search_path vacío, llave de
+-- idempotencia, rol + aal2 + organización activa ANTES de tocar nada):
+--   upsert_client, set_client_status, register_client_document   owner/admin/officer
+--   add_legal_rate_cap, upsert_loan_plan                         owner/admin
+-- RPC de lectura (sin efectos): search_clients (cualquier miembro),
+--   preview_schedule (owner/admin/officer).
+--
+-- Códigos de error nuevos o reutilizados: LND006 datos inválidos, LND010
+-- tope legal (tasa por encima, o sin tope vigente), LND012 solo anexado.
+--
+-- Requiere 0028–0033. Idempotente.
+
+-- ---------------------------------------------------------------------------
+-- Auxiliares de validación de JSON (internos; authenticated no los ejecuta)
+-- ---------------------------------------------------------------------------
+
+-- Texto recortado de p_obj->p_key; null si falta o está vacío.
+create or replace function lending.json_text(
+  p_obj jsonb, p_key text, p_label text, p_min int, p_max int, p_required boolean default false
+)
+returns text
+language plpgsql
+immutable
+security definer
+set search_path = ''
+as $$
+declare
+  v text;
+begin
+  if p_obj ? p_key and jsonb_typeof(p_obj -> p_key) not in ('string', 'null') then
+    perform lending.fail('LND006', format('%s debe ser texto.', p_label));
+  end if;
+  v := nullif(btrim(coalesce(p_obj ->> p_key, '')), '');
+  if v is null then
+    if p_required then
+      perform lending.fail('LND006', format('%s es obligatorio.', p_label));
+    end if;
+    return null;
+  end if;
+  if char_length(v) < p_min or char_length(v) > p_max then
+    perform lending.fail('LND006', format('%s debe tener entre %s y %s caracteres.', p_label, p_min, p_max));
+  end if;
+  return v;
+end;
+$$;
+
+-- Número de p_obj->p_key (acepta número JSON o texto numérico); null si falta
+-- o está vacío. Valida rango y máximo de decimales.
+create or replace function lending.json_num(
+  p_obj jsonb, p_key text, p_label text, p_min numeric, p_max numeric, p_decimals int
+)
+returns numeric
+language plpgsql
+immutable
+security definer
+set search_path = ''
+as $$
+declare
+  v text;
+  n numeric;
+begin
+  if p_obj ? p_key and jsonb_typeof(p_obj -> p_key) not in ('string', 'number', 'null') then
+    perform lending.fail('LND006', format('%s debe ser un número.', p_label));
+  end if;
+  v := nullif(btrim(coalesce(p_obj ->> p_key, '')), '');
+  if v is null then return null; end if;
+  if v !~ '^-?[0-9]{1,15}(\.[0-9]{1,12})?$' then
+    perform lending.fail('LND006', format('%s debe ser un número válido.', p_label));
+  end if;
+  n := v::numeric;
+  if n <> round(n, p_decimals) then
+    perform lending.fail('LND006', format('%s admite hasta %s decimales.', p_label, p_decimals));
+  end if;
+  if n < p_min or n > p_max then
+    perform lending.fail('LND006', format('%s debe estar entre %s y %s.', p_label, p_min, p_max));
+  end if;
+  return n;
+end;
+$$;
+
+-- Fecha ISO de p_obj->p_key; null si falta o está vacía.
+create or replace function lending.json_date(p_obj jsonb, p_key text, p_label text)
+returns date
+language plpgsql
+immutable
+security definer
+set search_path = ''
+as $$
+declare
+  v text := nullif(btrim(coalesce(p_obj ->> p_key, '')), '');
+begin
+  if v is null then return null; end if;
+  if v !~ '^\d{4}-\d{2}-\d{2}$' then
+    perform lending.fail('LND006', format('%s debe ser una fecha (AAAA-MM-DD).', p_label));
+  end if;
+  begin
+    return v::date;
+  exception when others then
+    perform lending.fail('LND006', format('%s no es una fecha válida.', p_label));
+  end;
+  return null;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Vistas
+-- ---------------------------------------------------------------------------
+
+create or replace view lending_api.v_clients
+with (security_invoker = true) as
+select
+  c.id,
+  c.org_id,
+  c.code,
+  c.full_name,
+  c.phone,
+  c.email,
+  c.city,
+  c.status,
+  c.risk_level,
+  c.doc_type,
+  c.doc_masked,
+  c.created_at,
+  c.updated_at
+from lending.clients c;
+
+create or replace view lending_api.v_client_detail
+with (security_invoker = true) as
+select
+  c.id,
+  c.org_id,
+  c.code,
+  c.full_name,
+  c.phone,
+  c.email,
+  c.address,
+  c.city,
+  c.birth_date,
+  c.occupation,
+  c.employer,
+  c.monthly_income,
+  c.status,
+  c.notes,
+  c.risk_level,
+  c.created_at,
+  c.updated_at,
+  c.doc_type,
+  c.doc_masked,
+  -- Número completo: la RLS de client_identities solo devuelve fila a
+  -- owner/admin/officer; para cajero y auditor queda null.
+  i.doc_number,
+  lending.has_role(c.org_id, array['owner', 'admin', 'officer']) as can_view_identity,
+  (select coalesce(jsonb_agg(jsonb_build_object(
+            'id', r.id, 'name', r.name, 'phone', r.phone, 'relationship', r.relationship
+          ) order by r.created_at, r.id), '[]'::jsonb)
+     from lending.client_references r
+    where r.client_id = c.id) as client_references,
+  (select coalesce(jsonb_agg(jsonb_build_object(
+            'id', d.id, 'kind', d.kind, 'storage_path', d.storage_path,
+            'mime', d.mime, 'size_bytes', d.size_bytes, 'created_at', d.created_at
+          ) order by d.created_at, d.id), '[]'::jsonb)
+     from lending.client_documents d
+    where d.client_id = c.id) as documents
+from lending.clients c
+left join lending.client_identities i on i.client_id = c.id;
+
+create or replace view lending_api.v_loan_plans
+with (security_invoker = true) as
+select
+  p.id,
+  p.org_id,
+  p.name,
+  p.description,
+  p.segment,
+  p.method,
+  p.frequency,
+  p.annual_rate,
+  p.min_amount,
+  p.max_amount,
+  p.min_term,
+  p.max_term,
+  p.origination_fee_pct,
+  p.origination_fee_mode,
+  p.late_interest_annual,
+  p.grace_days,
+  p.active,
+  p.created_at,
+  p.updated_at,
+  cap.max_effective_annual_rate as cap_rate,
+  cap.valid_to as cap_valid_to
+from lending.loan_plans p
+left join lending.organizations o on o.id = p.org_id
+left join lateral (
+  select c.max_effective_annual_rate, c.valid_to
+  from lending.legal_rate_caps c
+  where c.org_id = p.org_id
+    and c.segment = p.segment
+    and daterange(c.valid_from, c.valid_to, '[]') @> (now() at time zone coalesce(o.timezone, 'UTC'))::date
+  limit 1
+) cap on true;
+
+create or replace view lending_api.v_legal_rate_caps
+with (security_invoker = true) as
+select
+  c.id,
+  c.org_id,
+  c.segment,
+  c.max_effective_annual_rate,
+  c.valid_from,
+  c.valid_to,
+  c.source,
+  c.loaded_by,
+  c.created_at,
+  (daterange(c.valid_from, c.valid_to, '[]') @> (now() at time zone coalesce(o.timezone, 'UTC'))::date) as is_current,
+  case
+    when c.valid_to is not null
+         and daterange(c.valid_from, c.valid_to, '[]') @> (now() at time zone coalesce(o.timezone, 'UTC'))::date
+      then c.valid_to - (now() at time zone coalesce(o.timezone, 'UTC'))::date
+  end as days_to_expiry
+from lending.legal_rate_caps c
+left join lending.organizations o on o.id = c.org_id;
+
+revoke all on lending_api.v_clients, lending_api.v_client_detail, lending_api.v_loan_plans, lending_api.v_legal_rate_caps
+  from public, anon, authenticated;
+grant select on lending_api.v_clients, lending_api.v_client_detail, lending_api.v_loan_plans, lending_api.v_legal_rate_caps
+  to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- upsert_client
+-- ---------------------------------------------------------------------------
+-- p_client: campos de la ficha (con "id" para editar; sin "id" crea y asigna
+--   el código correlativo CL-000123). En edición solo cambian las claves
+--   presentes.
+-- p_identity: {"doc_type": "DUI|NIT|PASAPORTE|OTRO", "doc_number": "..."}.
+--   Obligatorio al crear; opcional al editar.
+-- p_references: arreglo [{name, phone, relationship}] (máx. 5); null = sin cambios.
+create or replace function lending_api.upsert_client(
+  p_org_id            uuid,
+  p_idempotency_key   uuid,
+  p_client            jsonb,
+  p_identity          jsonb default null,
+  p_references        jsonb default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_prev jsonb;
+  v_key text;
+  v_id uuid;
+  v_is_new boolean;
+  v_old lending.clients;
+  v_new lending.clients;
+  v_n bigint;
+  v_today date;
+  v_doc_type text;
+  v_doc_raw text;
+  v_doc_norm text;
+  v_hash text;
+  v_dup_code text;
+  v_ref jsonb;
+  v_result jsonb;
+  v_val text;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin', 'officer']);
+  perform lending.assert_aal2(p_org_id);
+  perform lending.assert_org_active(p_org_id);
+  v_prev := lending.idem_begin(p_org_id, p_idempotency_key, 'upsert_client');
+  if v_prev is not null then
+    return v_prev || jsonb_build_object('replayed', true);
+  end if;
+
+  if p_client is null or jsonb_typeof(p_client) <> 'object' then
+    perform lending.fail('LND006', 'Faltan los datos del cliente.');
+  end if;
+  for v_key in select jsonb_object_keys(p_client) loop
+    if v_key <> all (array['id', 'full_name', 'phone', 'email', 'address', 'city', 'birth_date',
+                           'occupation', 'employer', 'monthly_income', 'notes', 'risk_level']) then
+      perform lending.fail('LND006', format('Campo desconocido en la ficha del cliente: %s.', v_key));
+    end if;
+  end loop;
+
+  if p_client ? 'id' and jsonb_typeof(p_client -> 'id') <> 'null' and nullif(p_client ->> 'id', '') is not null then
+    begin
+      v_id := (p_client ->> 'id')::uuid;
+    exception when others then
+      perform lending.fail('LND006', 'El identificador del cliente no es válido.');
+    end;
+  end if;
+  v_is_new := v_id is null;
+  v_today := lending.org_today(p_org_id);
+
+  if v_is_new then
+    v_new.org_id := p_org_id;
+    v_new.status := 'active';
+  else
+    select * into v_old from lending.clients c where c.id = v_id and c.org_id = p_org_id for update;
+    if not found then
+      perform lending.fail('LND006', 'El cliente no existe en esta organización.');
+    end if;
+    v_new := v_old;
+  end if;
+
+  if p_client ? 'full_name' then v_new.full_name := lending.json_text(p_client, 'full_name', 'El nombre', 2, 160, true); end if;
+  if p_client ? 'phone' then
+    v_new.phone := lending.json_text(p_client, 'phone', 'El teléfono', 6, 30);
+    if v_new.phone is not null and v_new.phone !~ '^[0-9+()\-\s.]{6,30}$' then
+      perform lending.fail('LND006', 'El teléfono solo admite números, espacios y + ( ) - .');
+    end if;
+  end if;
+  if p_client ? 'email' then
+    v_new.email := lending.json_text(p_client, 'email', 'El correo', 5, 160);
+    if v_new.email is not null and v_new.email !~ '^[^@\s]+@[^@\s]+\.[^@\s]+$' then
+      perform lending.fail('LND006', 'El correo no tiene un formato válido.');
+    end if;
+  end if;
+  if p_client ? 'address' then v_new.address := lending.json_text(p_client, 'address', 'La dirección', 2, 300); end if;
+  if p_client ? 'city' then v_new.city := lending.json_text(p_client, 'city', 'La ciudad', 2, 80); end if;
+  if p_client ? 'occupation' then v_new.occupation := lending.json_text(p_client, 'occupation', 'La ocupación', 2, 120); end if;
+  if p_client ? 'employer' then v_new.employer := lending.json_text(p_client, 'employer', 'El empleador', 2, 120); end if;
+  if p_client ? 'notes' then v_new.notes := lending.json_text(p_client, 'notes', 'Las notas', 1, 2000); end if;
+  if p_client ? 'birth_date' then
+    v_new.birth_date := lending.json_date(p_client, 'birth_date', 'La fecha de nacimiento');
+    if v_new.birth_date is not null and (v_new.birth_date < date '1900-01-01' or v_new.birth_date > v_today) then
+      perform lending.fail('LND006', 'La fecha de nacimiento no es razonable.');
+    end if;
+  end if;
+  if p_client ? 'monthly_income' then
+    v_new.monthly_income := lending.json_num(p_client, 'monthly_income', 'El ingreso mensual', 0, 99999999999.99, 2);
+  end if;
+  if p_client ? 'risk_level' then
+    v_val := lending.json_text(p_client, 'risk_level', 'El nivel de riesgo', 3, 6);
+    if v_val is not null and v_val not in ('low', 'medium', 'high') then
+      perform lending.fail('LND006', 'El nivel de riesgo debe ser bajo, medio o alto.');
+    end if;
+    v_new.risk_level := v_val;
+  end if;
+  if v_new.full_name is null then
+    perform lending.fail('LND006', 'El nombre del cliente es obligatorio.');
+  end if;
+
+  -- Identidad
+  if p_identity is not null then
+    if jsonb_typeof(p_identity) <> 'object' then
+      perform lending.fail('LND006', 'La identidad del cliente no es válida.');
+    end if;
+    v_doc_type := upper(coalesce(lending.json_text(p_identity, 'doc_type', 'El tipo de documento', 3, 9, true), ''));
+    if v_doc_type not in ('DUI', 'NIT', 'PASAPORTE', 'OTRO') then
+      perform lending.fail('LND006', 'El tipo de documento debe ser DUI, NIT, PASAPORTE u OTRO.');
+    end if;
+    v_doc_raw := lending.json_text(p_identity, 'doc_number', 'El número de documento', 4, 40, true);
+    v_doc_norm := lending.normalize_doc(v_doc_raw);
+    if v_doc_type = 'DUI' and v_doc_norm !~ '^[0-9]{9}$' then
+      perform lending.fail('LND006', 'El DUI debe tener 9 dígitos.');
+    elsif v_doc_type = 'NIT' and v_doc_norm !~ '^[0-9]{14}$' then
+      perform lending.fail('LND006', 'El NIT debe tener 14 dígitos.');
+    elsif v_doc_type in ('PASAPORTE', 'OTRO') and v_doc_norm !~ '^[A-Z0-9]{4,20}$' then
+      perform lending.fail('LND006', 'El número de documento debe tener entre 4 y 20 letras o dígitos.');
+    end if;
+    v_hash := lending.doc_hash(v_doc_norm);
+
+    -- Serializa altas simultáneas del mismo documento.
+    perform pg_advisory_xact_lock(hashtextextended('lending.doc:' || p_org_id::text || ':' || v_doc_type || ':' || v_hash, 0));
+    select c.code into v_dup_code
+    from lending.client_identities i
+    join lending.clients c on c.id = i.client_id
+    where i.org_id = p_org_id and i.doc_type = v_doc_type and i.doc_number_hash = v_hash
+      and (v_id is null or i.client_id <> v_id)
+    limit 1;
+    if v_dup_code is not null then
+      perform lending.fail('LND006', format('Ya existe un cliente con ese documento (%s).', v_dup_code));
+    end if;
+    v_new.doc_type := v_doc_type;
+    v_new.doc_masked := lending.mask_doc(v_doc_norm);
+  elsif v_is_new then
+    perform lending.fail('LND006', 'El documento de identidad es obligatorio para crear un cliente.');
+  end if;
+
+  -- Referencias
+  if p_references is not null then
+    if jsonb_typeof(p_references) <> 'array' or jsonb_array_length(p_references) > 5 then
+      perform lending.fail('LND006', 'Las referencias deben ser una lista de hasta 5 personas.');
+    end if;
+    for v_ref in select * from jsonb_array_elements(p_references) loop
+      if jsonb_typeof(v_ref) <> 'object' then
+        perform lending.fail('LND006', 'Referencia inválida.');
+      end if;
+      perform lending.json_text(v_ref, 'name', 'El nombre de la referencia', 2, 120, true);
+      perform lending.json_text(v_ref, 'phone', 'El teléfono de la referencia', 6, 30);
+      perform lending.json_text(v_ref, 'relationship', 'El parentesco de la referencia', 2, 60);
+    end loop;
+  end if;
+
+  -- Escritura
+  if v_is_new then
+    update lending.counters set next = next + 1
+     where org_id = p_org_id and kind = 'client'
+    returning next - 1 into v_n;
+    if v_n is null then
+      perform lending.fail('LND007', 'La organización no tiene contador de clientes.');
+    end if;
+    v_new.code := 'CL-' || lpad(v_n::text, 6, '0');
+    insert into lending.clients (
+      org_id, code, full_name, phone, email, address, city, birth_date, occupation, employer,
+      monthly_income, status, notes, risk_level, doc_type, doc_masked, created_by, updated_by
+    ) values (
+      p_org_id, v_new.code, v_new.full_name, v_new.phone, v_new.email, v_new.address, v_new.city,
+      v_new.birth_date, v_new.occupation, v_new.employer, v_new.monthly_income, 'active', v_new.notes,
+      v_new.risk_level, v_new.doc_type, v_new.doc_masked, auth.uid(), auth.uid()
+    ) returning * into v_new;
+    v_id := v_new.id;
+  else
+    update lending.clients set
+      full_name = v_new.full_name, phone = v_new.phone, email = v_new.email, address = v_new.address,
+      city = v_new.city, birth_date = v_new.birth_date, occupation = v_new.occupation,
+      employer = v_new.employer, monthly_income = v_new.monthly_income, notes = v_new.notes,
+      risk_level = v_new.risk_level, doc_type = v_new.doc_type, doc_masked = v_new.doc_masked,
+      updated_at = now(), updated_by = auth.uid()
+    where id = v_id
+    returning * into v_new;
+  end if;
+
+  if p_identity is not null then
+    insert into lending.client_identities (client_id, org_id, doc_type, doc_number, doc_number_hash, created_by, updated_by)
+    values (v_id, p_org_id, v_doc_type, v_doc_raw, v_hash, auth.uid(), auth.uid())
+    on conflict (client_id) do update
+      set doc_type = excluded.doc_type,
+          doc_number = excluded.doc_number,
+          doc_number_hash = excluded.doc_number_hash,
+          updated_at = now(),
+          updated_by = auth.uid();
+  end if;
+
+  if p_references is not null then
+    delete from lending.client_references where client_id = v_id and org_id = p_org_id;
+    insert into lending.client_references (org_id, client_id, name, phone, relationship, created_by)
+    select p_org_id, v_id,
+           btrim(r ->> 'name'),
+           nullif(btrim(coalesce(r ->> 'phone', '')), ''),
+           nullif(btrim(coalesce(r ->> 'relationship', '')), ''),
+           auth.uid()
+    from jsonb_array_elements(p_references) with ordinality as t(r, ord)
+    order by ord;
+  end if;
+
+  v_result := jsonb_build_object('client_id', v_id, 'code', v_new.code, 'created', v_is_new, 'replayed', false);
+
+  perform lending.audit(
+    p_org_id,
+    case when v_is_new then 'create_client' else 'update_client' end,
+    'clients', v_id,
+    case when v_is_new then null else to_jsonb(v_old) end,
+    to_jsonb(v_new) || jsonb_build_object('identity_changed', p_identity is not null, 'references_replaced', p_references is not null)
+  );
+  perform lending.idem_end(p_org_id, p_idempotency_key, 'upsert_client', v_result);
+  return v_result;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- set_client_status
+-- ---------------------------------------------------------------------------
+create or replace function lending_api.set_client_status(
+  p_org_id            uuid,
+  p_idempotency_key   uuid,
+  p_client_id         uuid,
+  p_status            text,
+  p_reason            text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_prev jsonb;
+  v_old lending.clients;
+  v_reason text := nullif(btrim(coalesce(p_reason, '')), '');
+  v_result jsonb;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin', 'officer']);
+  perform lending.assert_aal2(p_org_id);
+  perform lending.assert_org_active(p_org_id);
+  v_prev := lending.idem_begin(p_org_id, p_idempotency_key, 'set_client_status');
+  if v_prev is not null then
+    return v_prev || jsonb_build_object('replayed', true);
+  end if;
+
+  if p_status is null or p_status not in ('active', 'blocked', 'archived') then
+    perform lending.fail('LND006', 'Estado de cliente inválido.');
+  end if;
+  if p_status <> 'active' and (v_reason is null or char_length(v_reason) < 3) then
+    perform lending.fail('LND006', 'Indica el motivo (mínimo 3 caracteres) para bloquear o archivar a un cliente.');
+  end if;
+  if v_reason is not null and char_length(v_reason) > 500 then
+    perform lending.fail('LND006', 'El motivo admite hasta 500 caracteres.');
+  end if;
+
+  select * into v_old from lending.clients c where c.id = p_client_id and c.org_id = p_org_id for update;
+  if not found then
+    perform lending.fail('LND006', 'El cliente no existe en esta organización.');
+  end if;
+
+  update lending.clients set status = p_status, updated_at = now(), updated_by = auth.uid() where id = p_client_id;
+
+  v_result := jsonb_build_object('client_id', p_client_id, 'status', p_status, 'replayed', false);
+  perform lending.audit(p_org_id, 'set_client_status', 'clients', p_client_id,
+    jsonb_build_object('status', v_old.status),
+    jsonb_build_object('status', p_status, 'reason', v_reason));
+  perform lending.idem_end(p_org_id, p_idempotency_key, 'set_client_status', v_result);
+  return v_result;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- register_client_document
+-- ---------------------------------------------------------------------------
+-- El archivo ya se subió a `lending-kyc/{org_id}/{client_id}/...` con una URL
+-- firmada de subida; esta RPC valida la ruta y registra los metadatos.
+create or replace function lending_api.register_client_document(
+  p_org_id            uuid,
+  p_idempotency_key   uuid,
+  p_client_id         uuid,
+  p_kind              text,
+  p_storage_path      text,
+  p_mime              text,
+  p_size_bytes        bigint
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_prev jsonb;
+  v_id uuid;
+  v_result jsonb;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin', 'officer']);
+  perform lending.assert_aal2(p_org_id);
+  perform lending.assert_org_active(p_org_id);
+  v_prev := lending.idem_begin(p_org_id, p_idempotency_key, 'register_client_document');
+  if v_prev is not null then
+    return v_prev || jsonb_build_object('replayed', true);
+  end if;
+
+  if not exists (select 1 from lending.clients c where c.id = p_client_id and c.org_id = p_org_id) then
+    perform lending.fail('LND006', 'El cliente no existe en esta organización.');
+  end if;
+  if p_kind is null or p_kind not in ('id_front', 'id_back', 'proof_income', 'contract', 'other') then
+    perform lending.fail('LND006', 'Tipo de documento inválido.');
+  end if;
+  if p_mime is null or p_mime not in ('image/jpeg', 'image/png', 'image/webp', 'application/pdf') then
+    perform lending.fail('LND006', 'Solo se aceptan imágenes (JPG, PNG, WEBP) o PDF.');
+  end if;
+  if p_size_bytes is null or p_size_bytes <= 0 or p_size_bytes > 10485760 then
+    perform lending.fail('LND006', 'El archivo debe pesar entre 1 byte y 10 MB.');
+  end if;
+  -- Ruta obligatoria: {org_id}/{client_id}/{archivo}, sin ".." ni subcarpetas extra.
+  if p_storage_path is null
+     or left(p_storage_path, 74) <> p_org_id::text || '/' || p_client_id::text || '/'
+     or substr(p_storage_path, 75) !~ '^[A-Za-z0-9._-]{1,120}$'
+     or p_storage_path like '%..%' then
+    perform lending.fail('LND006', 'La ruta del archivo no corresponde a este cliente.');
+  end if;
+  if (select count(*) from lending.client_documents d where d.client_id = p_client_id) >= 30 then
+    perform lending.fail('LND006', 'Este cliente ya tiene el máximo de 30 documentos.');
+  end if;
+  -- El archivo debe existir de verdad en el bucket privado.
+  if not exists (select 1 from storage.objects o where o.bucket_id = 'lending-kyc' and o.name = p_storage_path) then
+    perform lending.fail('LND006', 'No se encontró el archivo subido. Súbelo de nuevo.');
+  end if;
+  if exists (select 1 from lending.client_documents d where d.org_id = p_org_id and d.storage_path = p_storage_path) then
+    perform lending.fail('LND006', 'Ese archivo ya está registrado.');
+  end if;
+
+  insert into lending.client_documents (org_id, client_id, kind, storage_path, mime, size_bytes, created_by)
+  values (p_org_id, p_client_id, p_kind, p_storage_path, p_mime, p_size_bytes, auth.uid())
+  returning id into v_id;
+
+  v_result := jsonb_build_object('document_id', v_id, 'replayed', false);
+  perform lending.audit(p_org_id, 'register_client_document', 'client_documents', v_id, null,
+    jsonb_build_object('client_id', p_client_id, 'kind', p_kind, 'mime', p_mime, 'size_bytes', p_size_bytes));
+  perform lending.idem_end(p_org_id, p_idempotency_key, 'register_client_document', v_result);
+  return v_result;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- search_clients (lectura): nombre, código o documento
+-- ---------------------------------------------------------------------------
+-- Cualquier miembro puede buscar. Nombre y código: coincidencia parcial. Por
+-- documento: owner/admin/officer buscan parcialmente en el número; los demás
+-- roles solo por coincidencia EXACTA del número completo (vía hash), y nunca
+-- reciben el número en la respuesta.
+create or replace function lending_api.search_clients(
+  p_org_id   uuid,
+  p_query    text default null,
+  p_status   text default null,
+  p_limit    int default 50
+)
+returns setof lending_api.v_clients
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_q text := nullif(btrim(coalesce(p_query, '')), '');
+  v_norm text;
+  v_priv boolean;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin', 'officer', 'cashier', 'auditor']);
+  perform lending.assert_org_active(p_org_id);
+  if p_status is not null and p_status not in ('active', 'blocked', 'archived') then
+    perform lending.fail('LND006', 'Estado de cliente inválido.');
+  end if;
+  if v_q is not null and char_length(v_q) > 80 then
+    perform lending.fail('LND006', 'La búsqueda admite hasta 80 caracteres.');
+  end if;
+  v_norm := lending.normalize_doc(v_q);
+  v_priv := lending.has_role(p_org_id, array['owner', 'admin', 'officer']);
+
+  return query
+  select v.*
+  from lending_api.v_clients v
+  where v.org_id = p_org_id
+    and (p_status is null or v.status = p_status)
+    and (
+      v_q is null
+      or position(lower(v_q) in lower(v.full_name)) > 0
+      or position(lower(v_q) in lower(v.code)) > 0
+      or (char_length(v_norm) >= 4 and exists (
+            select 1 from lending.client_identities i
+             where i.client_id = v.id
+               and (i.doc_number_hash = lending.doc_hash(v_norm)
+                    or (v_priv and position(v_norm in lending.normalize_doc(i.doc_number)) > 0))
+          ))
+    )
+  order by v.full_name, v.code
+  limit greatest(1, least(coalesce(p_limit, 50), 200));
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- add_legal_rate_cap
+-- ---------------------------------------------------------------------------
+-- Carga un tramo de tope legal (TEA máxima, como fracción: 0.3475 = 34.75 %).
+-- Sin traslapes: si el tramo nuevo empieza dentro de uno vigente, se CIERRA el
+-- anterior un día antes (corrección) y se agrega el nuevo. No se puede
+-- empezar en o antes del inicio de un tramo ya cargado ni dejar un hueco al
+-- final de uno más largo.
+create or replace function lending_api.add_legal_rate_cap(
+  p_org_id                     uuid,
+  p_idempotency_key            uuid,
+  p_segment                    text,
+  p_max_effective_annual_rate  numeric,
+  p_valid_from                 date,
+  p_valid_to                   date default null,
+  p_source                     text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_prev jsonb;
+  v_source text := nullif(btrim(coalesce(p_source, '')), '');
+  v_today date;
+  r record;
+  v_closed jsonb := '[]'::jsonb;
+  v_id uuid;
+  v_result jsonb;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin']);
+  perform lending.assert_aal2(p_org_id);
+  perform lending.assert_org_active(p_org_id);
+  v_prev := lending.idem_begin(p_org_id, p_idempotency_key, 'add_legal_rate_cap');
+  if v_prev is not null then
+    return v_prev || jsonb_build_object('replayed', true);
+  end if;
+
+  v_today := lending.org_today(p_org_id);
+  if p_segment is null or p_segment not in ('consumo', 'microcredito', 'empresa', 'vivienda', 'otro') then
+    perform lending.fail('LND006', 'Segmento inválido.');
+  end if;
+  if p_max_effective_annual_rate is null or p_max_effective_annual_rate <= 0 or p_max_effective_annual_rate > 10
+     or p_max_effective_annual_rate <> round(p_max_effective_annual_rate, 8) then
+    perform lending.fail('LND006', 'La tasa máxima debe ser una fracción entre 0 y 10 (por ejemplo 0.3475 = 34.75 %), con hasta 8 decimales.');
+  end if;
+  if p_valid_from is null or p_valid_from < date '2000-01-01' or p_valid_from > v_today + 365 then
+    perform lending.fail('LND006', 'La fecha de inicio de vigencia no es válida.');
+  end if;
+  if p_valid_to is not null and (p_valid_to < p_valid_from or p_valid_to > p_valid_from + 3660) then
+    perform lending.fail('LND006', 'La fecha de fin debe ser igual o posterior al inicio (y dentro de 10 años).');
+  end if;
+  if v_source is null or char_length(v_source) < 3 or char_length(v_source) > 300 then
+    perform lending.fail('LND006', 'Indica la fuente (por ejemplo, "BCR, tasas máximas vigentes, publicación del ...").');
+  end if;
+
+  perform pg_advisory_xact_lock(hashtextextended('lending.caps:' || p_org_id::text || ':' || p_segment, 0));
+
+  for r in
+    select c.id, c.valid_from, c.valid_to
+    from lending.legal_rate_caps c
+    where c.org_id = p_org_id and c.segment = p_segment
+      and daterange(c.valid_from, c.valid_to, '[]') && daterange(p_valid_from, p_valid_to, '[]')
+    order by c.valid_from
+    for update
+  loop
+    if r.valid_from >= p_valid_from then
+      perform lending.fail('LND006', format(
+        'El nuevo tramo se traslapa con uno que empieza el %s. Para corregir, el nuevo tramo debe empezar después del inicio del tramo vigente.', r.valid_from));
+    end if;
+    if p_valid_to is not null and (r.valid_to is null or r.valid_to > p_valid_to) then
+      perform lending.fail('LND006', 'El nuevo tramo terminaría en medio de un tramo vigente y dejaría un hueco: deja la fecha de fin vacía o hazla coincidir.');
+    end if;
+    update lending.legal_rate_caps set valid_to = p_valid_from - 1 where id = r.id;
+    v_closed := v_closed || to_jsonb(r.id);
+  end loop;
+
+  insert into lending.legal_rate_caps (org_id, segment, max_effective_annual_rate, valid_from, valid_to, source, loaded_by)
+  values (p_org_id, p_segment, p_max_effective_annual_rate, p_valid_from, p_valid_to, v_source, auth.uid())
+  returning id into v_id;
+
+  v_result := jsonb_build_object('cap_id', v_id, 'closed_cap_ids', v_closed, 'replayed', false);
+  perform lending.audit(p_org_id, 'add_legal_rate_cap', 'legal_rate_caps', v_id, null,
+    jsonb_build_object('segment', p_segment, 'max_effective_annual_rate', p_max_effective_annual_rate,
+                       'valid_from', p_valid_from, 'valid_to', p_valid_to, 'source', v_source, 'closed_cap_ids', v_closed));
+  perform lending.idem_end(p_org_id, p_idempotency_key, 'add_legal_rate_cap', v_result);
+  return v_result;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- upsert_loan_plan
+-- ---------------------------------------------------------------------------
+-- p_plan: campos del plan (con "id" para editar; en edición solo cambian las
+-- claves presentes, así "desactivar" es {"id": ..., "active": false}).
+-- Tasas como fracción (0.36), comisión en porcentaje (2.5).
+-- Valida contra el tope legal vigente del segmento (LND010) cuando el plan
+-- queda activo y es nuevo, se reactiva o cambia sus términos financieros.
+-- Un plan ya usado por préstamos no cambia sus términos financieros (se
+-- desactiva y se crea otro); la guarda consulta lending.loans si existe (F3).
+create or replace function lending_api.upsert_loan_plan(
+  p_org_id            uuid,
+  p_idempotency_key   uuid,
+  p_plan              jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_prev jsonb;
+  v_key text;
+  v_id uuid;
+  v_is_new boolean;
+  v_old lending.loan_plans;
+  v_new lending.loan_plans;
+  v_val text;
+  v_validation jsonb := null;
+  v_financial_changed boolean := false;
+  v_used boolean := false;
+  v_result jsonb;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin']);
+  perform lending.assert_aal2(p_org_id);
+  perform lending.assert_org_active(p_org_id);
+  v_prev := lending.idem_begin(p_org_id, p_idempotency_key, 'upsert_loan_plan');
+  if v_prev is not null then
+    return v_prev || jsonb_build_object('replayed', true);
+  end if;
+
+  if p_plan is null or jsonb_typeof(p_plan) <> 'object' then
+    perform lending.fail('LND006', 'Faltan los datos del plan.');
+  end if;
+  for v_key in select jsonb_object_keys(p_plan) loop
+    if v_key <> all (array['id', 'name', 'description', 'segment', 'method', 'frequency', 'annual_rate',
+                           'min_amount', 'max_amount', 'min_term', 'max_term', 'origination_fee_pct',
+                           'origination_fee_mode', 'late_interest_annual', 'grace_days', 'active']) then
+      perform lending.fail('LND006', format('Campo desconocido en el plan: %s.', v_key));
+    end if;
+  end loop;
+
+  if p_plan ? 'id' and jsonb_typeof(p_plan -> 'id') <> 'null' and nullif(p_plan ->> 'id', '') is not null then
+    begin
+      v_id := (p_plan ->> 'id')::uuid;
+    exception when others then
+      perform lending.fail('LND006', 'El identificador del plan no es válido.');
+    end;
+  end if;
+  v_is_new := v_id is null;
+
+  if v_is_new then
+    v_new.org_id := p_org_id;
+    v_new.active := true;
+    v_new.origination_fee_pct := 0;
+    v_new.origination_fee_mode := 'deducted';
+    v_new.late_interest_annual := 0;
+  else
+    select * into v_old from lending.loan_plans p where p.id = v_id and p.org_id = p_org_id for update;
+    if not found then
+      perform lending.fail('LND006', 'El plan no existe en esta organización.');
+    end if;
+    v_new := v_old;
+  end if;
+
+  if p_plan ? 'name' then v_new.name := lending.json_text(p_plan, 'name', 'El nombre del plan', 2, 120, true); end if;
+  if p_plan ? 'description' then v_new.description := lending.json_text(p_plan, 'description', 'La descripción', 1, 500); end if;
+  if p_plan ? 'segment' then v_new.segment := lending.json_text(p_plan, 'segment', 'El segmento', 3, 20, true); end if;
+  if p_plan ? 'method' then v_new.method := lending.json_text(p_plan, 'method', 'El método', 3, 10, true); end if;
+  if p_plan ? 'frequency' then v_new.frequency := lending.json_text(p_plan, 'frequency', 'La frecuencia', 3, 12, true); end if;
+  if p_plan ? 'annual_rate' then v_new.annual_rate := lending.json_num(p_plan, 'annual_rate', 'La tasa anual', 0, 10, 8); end if;
+  if p_plan ? 'min_amount' then v_new.min_amount := lending.json_num(p_plan, 'min_amount', 'El monto mínimo', 0.01, 10000000, 2); end if;
+  if p_plan ? 'max_amount' then v_new.max_amount := lending.json_num(p_plan, 'max_amount', 'El monto máximo', 0.01, 10000000, 2); end if;
+  if p_plan ? 'min_term' then v_new.min_term := lending.json_num(p_plan, 'min_term', 'El plazo mínimo', 1, 520, 0)::int; end if;
+  if p_plan ? 'max_term' then v_new.max_term := lending.json_num(p_plan, 'max_term', 'El plazo máximo', 1, 520, 0)::int; end if;
+  if p_plan ? 'origination_fee_pct' then
+    v_new.origination_fee_pct := coalesce(lending.json_num(p_plan, 'origination_fee_pct', 'La comisión', 0, 100, 4), 0);
+  end if;
+  if p_plan ? 'origination_fee_mode' then
+    v_new.origination_fee_mode := lending.json_text(p_plan, 'origination_fee_mode', 'El modo de comisión', 6, 10, true);
+  end if;
+  if p_plan ? 'late_interest_annual' then
+    v_new.late_interest_annual := coalesce(lending.json_num(p_plan, 'late_interest_annual', 'La sobretasa moratoria', 0, 10, 8), 0);
+  end if;
+  if p_plan ? 'grace_days' then
+    v_new.grace_days := lending.json_num(p_plan, 'grace_days', 'Los días de gracia', 0, 30, 0)::int;
+  end if;
+  if p_plan ? 'active' then
+    if jsonb_typeof(p_plan -> 'active') <> 'boolean' then
+      perform lending.fail('LND006', '"active" debe ser verdadero o falso.');
+    end if;
+    v_new.active := (p_plan ->> 'active')::boolean;
+  end if;
+
+  -- Campos obligatorios y coherencia
+  if v_new.name is null or v_new.segment is null or v_new.method is null or v_new.frequency is null
+     or v_new.annual_rate is null or v_new.min_amount is null or v_new.max_amount is null
+     or v_new.min_term is null or v_new.max_term is null then
+    perform lending.fail('LND006', 'Faltan datos del plan (nombre, segmento, método, frecuencia, tasa, montos y plazos).');
+  end if;
+  if v_new.segment not in ('consumo', 'microcredito', 'empresa', 'vivienda', 'otro') then
+    perform lending.fail('LND006', 'Segmento inválido.');
+  end if;
+  if v_new.method not in ('french', 'german', 'flat') then
+    perform lending.fail('LND006', 'Método inválido: usa french, german o flat.');
+  end if;
+  if v_new.frequency not in ('weekly', 'biweekly', 'semimonthly', 'monthly') then
+    perform lending.fail('LND006', 'Frecuencia inválida: usa weekly, biweekly, semimonthly o monthly.');
+  end if;
+  if v_new.origination_fee_mode not in ('deducted', 'financed', 'upfront') then
+    perform lending.fail('LND006', 'Modo de comisión inválido: usa deducted, financed o upfront.');
+  end if;
+  if v_new.max_amount < v_new.min_amount then
+    perform lending.fail('LND006', 'El monto máximo no puede ser menor que el mínimo.');
+  end if;
+  if v_new.max_term < v_new.min_term then
+    perform lending.fail('LND006', 'El plazo máximo no puede ser menor que el mínimo.');
+  end if;
+
+  if not v_is_new then
+    v_financial_changed :=
+      (v_new.segment, v_new.method, v_new.frequency, v_new.annual_rate, v_new.min_amount, v_new.max_amount,
+       v_new.min_term, v_new.max_term, v_new.origination_fee_pct, v_new.origination_fee_mode,
+       v_new.late_interest_annual, v_new.grace_days)
+      is distinct from
+      (v_old.segment, v_old.method, v_old.frequency, v_old.annual_rate, v_old.min_amount, v_old.max_amount,
+       v_old.min_term, v_old.max_term, v_old.origination_fee_pct, v_old.origination_fee_mode,
+       v_old.late_interest_annual, v_old.grace_days);
+
+    -- Guarda F3: un plan con préstamos no cambia sus términos financieros.
+    if v_financial_changed and to_regclass('lending.loans') is not null then
+      execute 'select exists (select 1 from lending.loans l where l.plan_id = $1)' into v_used using v_id;
+      if v_used then
+        perform lending.fail('LND006', 'Este plan ya tiene préstamos: no se editan sus términos financieros. Desactívalo y crea uno nuevo.');
+      end if;
+    end if;
+  end if;
+
+  if exists (
+    select 1 from lending.loan_plans p
+    where p.org_id = p_org_id and lower(btrim(p.name)) = lower(btrim(v_new.name))
+      and (v_id is null or p.id <> v_id)
+  ) then
+    perform lending.fail('LND006', 'Ya existe un plan con ese nombre.');
+  end if;
+
+  -- Tope legal (LND010)
+  if v_new.active and (v_is_new or v_financial_changed or not v_old.active) then
+    v_validation := lending.validate_plan_cap(
+      p_org_id, v_new.segment, v_new.method, v_new.frequency, v_new.annual_rate,
+      v_new.min_amount, v_new.max_amount, v_new.min_term, v_new.max_term,
+      v_new.origination_fee_pct, v_new.origination_fee_mode, v_new.late_interest_annual);
+  end if;
+
+  if v_is_new then
+    insert into lending.loan_plans (
+      org_id, name, description, segment, method, frequency, annual_rate, min_amount, max_amount,
+      min_term, max_term, origination_fee_pct, origination_fee_mode, late_interest_annual,
+      grace_days, active, created_by, updated_by
+    ) values (
+      p_org_id, v_new.name, v_new.description, v_new.segment, v_new.method, v_new.frequency, v_new.annual_rate,
+      v_new.min_amount, v_new.max_amount, v_new.min_term, v_new.max_term, v_new.origination_fee_pct,
+      v_new.origination_fee_mode, v_new.late_interest_annual, v_new.grace_days, v_new.active, auth.uid(), auth.uid()
+    ) returning * into v_new;
+    v_id := v_new.id;
+  else
+    update lending.loan_plans set
+      name = v_new.name, description = v_new.description, segment = v_new.segment, method = v_new.method,
+      frequency = v_new.frequency, annual_rate = v_new.annual_rate, min_amount = v_new.min_amount,
+      max_amount = v_new.max_amount, min_term = v_new.min_term, max_term = v_new.max_term,
+      origination_fee_pct = v_new.origination_fee_pct, origination_fee_mode = v_new.origination_fee_mode,
+      late_interest_annual = v_new.late_interest_annual, grace_days = v_new.grace_days,
+      active = v_new.active, updated_at = now(), updated_by = auth.uid()
+    where id = v_id
+    returning * into v_new;
+  end if;
+
+  v_result := jsonb_build_object('plan_id', v_id, 'created', v_is_new, 'validation', v_validation, 'replayed', false);
+  perform lending.audit(
+    p_org_id,
+    case
+      when v_is_new then 'create_loan_plan'
+      when v_old.active and not v_new.active then 'deactivate_loan_plan'
+      else 'update_loan_plan'
+    end,
+    'loan_plans', v_id,
+    case when v_is_new then null else to_jsonb(v_old) end,
+    to_jsonb(v_new));
+  perform lending.idem_end(p_org_id, p_idempotency_key, 'upsert_loan_plan', v_result);
+  return v_result;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- preview_schedule (lectura, sin efectos)
+-- ---------------------------------------------------------------------------
+-- Calendario, totales y TEA para unas condiciones. Con p_segment devuelve
+-- también el tope legal vigente y si la TEA (y TEA + sobretasa moratoria)
+-- cumple; con p_late_interest_annual > 0 informa la TEA + mora.
+create or replace function lending_api.preview_schedule(
+  p_org_id                uuid,
+  p_method                text,
+  p_frequency             text,
+  p_principal             numeric,
+  p_annual_rate           numeric,
+  p_term_count            int,
+  p_first_due_date        date,
+  p_origination_fee_pct   numeric default 0,
+  p_fee_mode              text default 'deducted',
+  p_segment               text default null,
+  p_late_interest_annual  numeric default 0
+)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_today date;
+  v_calc jsonb;
+  v_cap lending.legal_rate_caps;
+  v_tea numeric;
+  v_cap_json jsonb := null;
+begin
+  perform lending.assert_role(p_org_id, array['owner', 'admin', 'officer']);
+  perform lending.assert_org_active(p_org_id);
+  v_today := lending.org_today(p_org_id);
+
+  if p_method is null or p_method not in ('french', 'german', 'flat') then
+    perform lending.fail('LND006', 'Método inválido.');
+  end if;
+  if p_frequency is null or lending.periods_per_year(p_frequency) is null then
+    perform lending.fail('LND006', 'Frecuencia inválida.');
+  end if;
+  if p_principal is null or p_principal <= 0 or p_principal > 10000000 or p_principal <> round(p_principal, 2) then
+    perform lending.fail('LND006', 'El monto debe ser mayor que 0, con hasta 2 decimales y hasta $10,000,000.');
+  end if;
+  if p_annual_rate is null or p_annual_rate < 0 or p_annual_rate > 10 or p_annual_rate <> round(p_annual_rate, 8) then
+    perform lending.fail('LND006', 'La tasa anual debe ser una fracción entre 0 y 10 (por ejemplo 0.36 = 36 %).');
+  end if;
+  if p_term_count is null or p_term_count < 1 or p_term_count > 520 then
+    perform lending.fail('LND006', 'El plazo debe estar entre 1 y 520 cuotas.');
+  end if;
+  if p_first_due_date is null or p_first_due_date < v_today - 366 or p_first_due_date > v_today + 366 then
+    perform lending.fail('LND006', 'La fecha de la primera cuota debe estar dentro de un año de hoy.');
+  end if;
+  if p_origination_fee_pct is null or p_origination_fee_pct < 0 or p_origination_fee_pct > 100 then
+    perform lending.fail('LND006', 'La comisión debe estar entre 0 y 100 %.');
+  end if;
+  if p_late_interest_annual is null or p_late_interest_annual < 0 or p_late_interest_annual > 10 then
+    perform lending.fail('LND006', 'La sobretasa moratoria debe estar entre 0 y 10 (fracción).');
+  end if;
+  if p_segment is not null and p_segment not in ('consumo', 'microcredito', 'empresa', 'vivienda', 'otro') then
+    perform lending.fail('LND006', 'Segmento inválido.');
+  end if;
+
+  v_calc := lending.loan_terms_calc(p_method, p_frequency, p_principal, p_annual_rate, p_term_count,
+                                    p_first_due_date, p_origination_fee_pct, p_fee_mode);
+  v_tea := (v_calc ->> 'effective_annual_rate')::numeric;
+
+  if p_segment is not null then
+    v_cap := lending.current_cap(p_org_id, p_segment);
+    if v_cap.id is null then
+      v_cap_json := jsonb_build_object('segment', p_segment, 'available', false);
+    else
+      v_cap_json := jsonb_build_object(
+        'segment', p_segment,
+        'available', true,
+        'max_effective_annual_rate', v_cap.max_effective_annual_rate::text,
+        'valid_from', v_cap.valid_from,
+        'valid_to', v_cap.valid_to,
+        'within_cap', v_tea <= v_cap.max_effective_annual_rate,
+        'tea_plus_late', (v_tea + p_late_interest_annual)::text,
+        'within_cap_with_late', (v_tea + p_late_interest_annual) <= v_cap.max_effective_annual_rate
+      );
+    end if;
+  end if;
+
+  return v_calc || jsonb_build_object(
+    'first_due_date', p_first_due_date,
+    'late_interest_annual', p_late_interest_annual::text,
+    'legal_cap', v_cap_json
+  );
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Permisos
+-- ---------------------------------------------------------------------------
+revoke all on function
+  lending.json_text(jsonb, text, text, int, int, boolean),
+  lending.json_num(jsonb, text, text, numeric, numeric, int),
+  lending.json_date(jsonb, text, text)
+  from public, anon, authenticated;
+
+revoke all on function lending_api.upsert_client(uuid, uuid, jsonb, jsonb, jsonb) from public, anon, authenticated;
+revoke all on function lending_api.set_client_status(uuid, uuid, uuid, text, text) from public, anon, authenticated;
+revoke all on function lending_api.register_client_document(uuid, uuid, uuid, text, text, text, bigint) from public, anon, authenticated;
+revoke all on function lending_api.search_clients(uuid, text, text, int) from public, anon, authenticated;
+revoke all on function lending_api.add_legal_rate_cap(uuid, uuid, text, numeric, date, date, text) from public, anon, authenticated;
+revoke all on function lending_api.upsert_loan_plan(uuid, uuid, jsonb) from public, anon, authenticated;
+revoke all on function lending_api.preview_schedule(uuid, text, text, numeric, numeric, int, date, numeric, text, text, numeric) from public, anon, authenticated;
+
+grant execute on function lending_api.upsert_client(uuid, uuid, jsonb, jsonb, jsonb) to authenticated;
+grant execute on function lending_api.set_client_status(uuid, uuid, uuid, text, text) to authenticated;
+grant execute on function lending_api.register_client_document(uuid, uuid, uuid, text, text, text, bigint) to authenticated;
+grant execute on function lending_api.search_clients(uuid, text, text, int) to authenticated;
+grant execute on function lending_api.add_legal_rate_cap(uuid, uuid, text, numeric, date, date, text) to authenticated;
+grant execute on function lending_api.upsert_loan_plan(uuid, uuid, jsonb) to authenticated;
+grant execute on function lending_api.preview_schedule(uuid, text, text, numeric, numeric, int, date, numeric, text, text, numeric) to authenticated;
+
+-- ===== 0035_lending_kyc_storage.sql =====
+-- Kipo Créditos — F1: bucket privado `lending-kyc` para los documentos de
+-- identidad de los clientes (docs/creditos/PLAN.md, secciones 4.2 y 7.2 #10).
+--
+--   * Bucket PRIVADO (public = false): nada se sirve por URL pública; la app
+--     lee con URLs firmadas de corta vida (createSignedUrl) y sube con URLs
+--     firmadas de subida (createSignedUploadUrl).
+--   * Límite de 10 MB por archivo y solo JPG / PNG / WEBP / PDF.
+--   * Ruta obligatoria: {org_id}/{client_id}/{archivo}. Las políticas de
+--     storage.objects miran el PRIMER segmento (org_id) y el rol del miembro:
+--       - leer (y por tanto firmar URLs de lectura): owner/admin/officer de
+--         esa organización (cajero y auditor no ven los documentos de identidad).
+--       - subir: owner/admin/officer de esa organización, con sesión aal2 si la
+--         organización exige MFA, y solo bajo un cliente que exista en ella.
+--       - sin UPDATE ni DELETE para nadie desde la API (los archivos no se
+--         sobrescriben ni se borran desde la app).
+--   * Las políticas consultan lending.members / lending.organizations /
+--     lending.clients directamente (authenticated ya tiene SELECT filtrado por
+--     RLS) para no abrir funciones de `lending` a la API.
+--
+-- Se aplica a mano en el SQL Editor de Supabase. Idempotente.
+
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+  'lending-kyc', 'lending-kyc', false, 10485760,
+  array['image/jpeg', 'image/png', 'image/webp', 'application/pdf']
+)
+on conflict (id) do update
+  set public = false,
+      file_size_limit = excluded.file_size_limit,
+      allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists lending_kyc_select on storage.objects;
+create policy lending_kyc_select on storage.objects
+  for select to authenticated
+  using (
+    bucket_id = 'lending-kyc'
+    and exists (
+      select 1 from lending.members m
+      where m.org_id::text = (storage.foldername(name))[1]
+        and m.auth_user_id = auth.uid()
+        and m.status = 'active'
+        and m.role in ('owner', 'admin', 'officer')
+    )
+  );
+
+drop policy if exists lending_kyc_insert on storage.objects;
+create policy lending_kyc_insert on storage.objects
+  for insert to authenticated
+  with check (
+    bucket_id = 'lending-kyc'
+    and array_length(storage.foldername(name), 1) = 2
+    and exists (
+      select 1 from lending.members m
+      where m.org_id::text = (storage.foldername(name))[1]
+        and m.auth_user_id = auth.uid()
+        and m.status = 'active'
+        and m.role in ('owner', 'admin', 'officer')
+    )
+    and exists (
+      select 1 from lending.clients c
+      where c.org_id::text = (storage.foldername(name))[1]
+        and c.id::text = (storage.foldername(name))[2]
+    )
+    and (
+      coalesce((
+        select (o.settings ->> 'require_mfa')::boolean
+        from lending.organizations o
+        where o.id::text = (storage.foldername(name))[1]
+      ), true) = false
+      or coalesce(auth.jwt() ->> 'aal', '') = 'aal2'
+    )
+  );

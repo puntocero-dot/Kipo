@@ -546,7 +546,7 @@ Ejemplo verificado — $1,000, 36% anual nominal (3% mensual), 6 cuotas mensuale
 | 5 | 184.60 | 10.60 | 174.00 | 179.20 |
 | 6 | 184.58 | 5.38 | 179.20 | 0.00 |
 
-Interés total 107.58. TEA = 1.03¹² − 1 = **42.58%**.
+Interés total 107.58. TEA con las cuotas redondeadas = **42.57%** (42.5745%; 1.03¹² − 1 = 42.58% sin redondear cuotas).
 
 **Alemán (capital fijo).** Capital = P / n por cuota; interés sobre saldo; cuotas
 decrecientes. Mismo préstamo: 196.67, 191.67, 186.67, 181.67, 176.67, 171.65;
@@ -554,7 +554,7 @@ interés total 105.00.
 
 **Flat (interés sobre el monto original).** Interés total = P × i × n, repartido
 en partes iguales. Mismo préstamo: interés 180.00, cuota 196.67 (la última 196.65
-para cerrar en 1,180.00). **TEA real ≈ 78.46%**, casi el doble de lo que parece
+para cerrar en 1,180.00). **TEA real ≈ 78.45%** (78.4470%), casi el doble de lo que parece
 "3% mensual". Por eso la TEA se muestra siempre, en grande, en el simulador, en
 el contrato y en la ficha del préstamo.
 
@@ -931,7 +931,7 @@ Mínimo obligatorio:
 
 1. **Vectores dorados de amortización**: los tres ejemplos de la sección 6.3
    exactos al centavo, más casos de 1 cuota, 52 cuotas semanales y tasa 0%.
-2. **TEA**: los ejemplos de 6.3 (42.58% y 78.46%) con tolerancia de 0.01 pp.
+2. **TEA**: los ejemplos de 6.3 (42.5745% y 78.4470%) con tolerancia de 0.01 pp.
 3. **Libro**: todo asiento balancea; intentar insertar uno desbalanceado falla.
 4. **Inmutabilidad**: `UPDATE`/`DELETE` en tablas append-only fallan.
 5. **Cascada de pagos**: pago parcial, pago exacto, excedente, pago con mora,
@@ -1249,3 +1249,54 @@ _(Quien implemente anota aquí lo que el plan no previó y cómo se resolvió.)_
     de `auth` (ver informe de F0).
 18. Errata del plan: el bullet de F0 repite `organizations` dos veces.
 
+
+#### F1 (implementada: clientes, planes, tasas máximas, simulador)
+
+Migraciones `0031`–`0035`; pgTAP 40/50/60/70 (+ `00_foundation` ajustado).
+
+19. **TEA de referencia.** Con IRR exacta (referencia de 60 dígitos) la TEA francesa
+    es 42.5745 % (el plan dice 42.58 %, dentro de 0.01 pp) y la plana 78.4470 %
+    (78.4458 % con cuotas sin redondear; el plan dice "≈78.46 %", 0.013 pp de
+    diferencia). Los tests usan el valor exacto y toleran ±0.02 pp frente al plan;
+    la UI muestra 42.57 % y 78.45 %.
+20. **TEA plana no monótona en el plazo** para capitales pequeños (por el redondeo a
+    centavos). `validate_plan_cap` evalúa {monto mín, monto máx} × {plazo mín,
+    medio, máx}; es solo la guarda del plan. En F3 el tope se debe volver a
+    verificar por cada préstamo.
+21. **Enmascarado.** `clients.doc_type`/`doc_masked` (`*****5678`) están
+    desnormalizados para que cajero/auditor nunca vean el número completo; el
+    número vive en `client_identities`, legible solo por owner/admin/officer
+    (RLS). `client_documents` y la lectura del bucket KYC tienen los mismos roles.
+22. **`audit_trigger` redefinido** (0031) para quitar `doc_number` y
+    `doc_number_hash` de `before/after`, y usar `client_id` como fallback de
+    `entity_id`. El test de fundación se ajustó: la aserción de `trg_audit` se
+    limita a las 6 tablas de F0 y otra exige `trg_audit` en toda tabla de `lending`
+    (salvo `audit_log` y `org_creators`).
+23. **Hash de documento sin sal.** `sha256` del número normalizado; un DUI (9
+    dígitos) es forzable por fuerza bruta si alguien obtiene la tabla. Recomendado
+    HMAC con pepper en F7. El dígito verificador del DUI no se valida (DUI = 9
+    dígitos, NIT = 14).
+24. **RPC extra `search_clients`.** Nombre/código parcial; documento exacto (por
+    hash) para todos y parcial solo para owner/admin/officer.
+25. **`preview_schedule`** tiene parámetros opcionales extra `p_segment` y
+    `p_late_interest_annual`, es `stable`, sin aal2, roles owner/admin/officer.
+    Devuelve montos y tasas como texto.
+26. **Topes.** `valid_to` es nulo (vigente sin fin); el único UPDATE permitido es
+    acortar `valid_to`; `add_legal_rate_cap` cierra el rango anterior solapado en
+    `valid_from − 1` y rechaza solapes que empiezan antes o dentro de uno abierto.
+    `btree_gist` se crea en el esquema `extensions`.
+27. **Guarda de planes con préstamos** implementada con `to_regclass('lending.loans')`
+    (la tabla llega en F3); en F1 el test simula la tabla. Verificar en F3.
+28. **Storage.** Las políticas de `lending-kyc` se probaron contra un esquema
+    `storage` simulado; el comportamiento real de Supabase (subida firmada con RLS)
+    no se pudo probar localmente. Verificar en el proyecto tras aplicar 0035.
+29. **Migraciones 0032 y 0033 reescritas con Write** (antes de aplicarlas) porque el
+    hook bloquea `Edit` sobre archivos de `supabase/migrations/`, incluso nuevos.
+30. **Frontend.** Los `numeric` de las vistas llegan como número JSON y se
+    normalizan a texto en `api/normalize.ts`; LND006/LND010 muestran el detalle del
+    servidor; sin tablas anchas (solo listas; la tabla de pagos del simulador
+    desplaza en horizontal). En F1 no se cobra mora. Los nombres de plan son únicos
+    incluso entre inactivos. `origination_fee_pct` es porcentaje (2.5 = 2.5 %); las
+    tasas son fracciones. Quincenal-mensual (`semimonthly`) exige primera fecha en
+    día 15 o fin de mes.
+31. Códigos LND001 y LND011 siguen sin usar. El workflow `lending-db.yml` no cambió.

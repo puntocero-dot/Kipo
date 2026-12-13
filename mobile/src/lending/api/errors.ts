@@ -34,6 +34,8 @@ export class LendingError extends Error {
 }
 
 const CODE_RE = /\bLND\d{3}\b/;
+const CODE_PREFIX_RE = /^.*?\bLND\d{3}:\s*/s;
+const DETAIL_CODES = new Set(['LND006', 'LND010']);
 
 interface PostgrestLikeError {
   message?: string;
@@ -46,7 +48,13 @@ export function toLendingError(err: unknown): LendingError {
   const e = (err ?? {}) as PostgrestLikeError;
   const raw = e.message ?? (typeof err === 'string' ? err : '');
   const code = raw.match(CODE_RE)?.[0] ?? e.hint?.match(CODE_RE)?.[0] ?? null;
-  if (code && LND_MESSAGES[code]) return new LendingError(code, LND_MESSAGES[code], raw);
+  if (code && LND_MESSAGES[code]) {
+    // LND006 (datos inválidos) y LND010 (tope legal) traen en el mensaje del
+    // servidor el detalle concreto ("Ya existe un plan con ese nombre.",
+    // "La TEA del plan ... supera el tope ..."): es más útil que el genérico.
+    const detail = DETAIL_CODES.has(code) ? raw.replace(CODE_PREFIX_RE, '').trim() : '';
+    return new LendingError(code, detail || LND_MESSAGES[code], raw);
+  }
   // Errores de Postgres/PostgREST conocidos
   if (e.code === '42501') {
     return new LendingError(null, 'Sin acceso. Si es la primera vez, el administrador debe habilitar el módulo (esquema lending_api).', raw);

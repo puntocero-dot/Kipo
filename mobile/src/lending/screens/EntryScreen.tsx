@@ -46,8 +46,10 @@ export function EntryScreen() {
             {activeOrg.country} · {activeOrg.currency} · {activeOrg.timezone}
           </Muted>
           <Muted>
-            Tu organización está lista. Clientes, planes de pago, préstamos, socios y caja se irán habilitando aquí por etapas.
+            Ya puedes llevar tus clientes, definir planes de pago, cargar las tasas máximas del BCR y simular préstamos (barra de abajo). Préstamos, pagos, socios y caja se irán habilitando por etapas.
           </Muted>
+          <SecondaryButton label="Clientes" onPress={() => router.push('/creditos/clientes')} />
+          <SecondaryButton label="Planes de pago y tasas máximas" onPress={() => router.push('/creditos/mas')} />
           {organizations.length > 1 && <SecondaryButton label="Cambiar de organización" onPress={clearActiveOrg} />}
         </Card>
       ) : organizations.length > 0 ? (

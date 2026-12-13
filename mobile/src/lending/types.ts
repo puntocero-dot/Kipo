@@ -51,3 +51,236 @@ export interface MfaStatus {
   nextLevel: string | null;
   verifiedFactors: { id: string; friendlyName: string | null }[];
 }
+
+// ---------------------------------------------------------------------------
+// F1: clientes, planes de pago, tasas máximas y simulador
+// ---------------------------------------------------------------------------
+
+// Permisos por rol según la matriz de PLAN 7.1 (el servidor siempre los vuelve
+// a validar; esto solo decide qué botones se muestran).
+export const CLIENT_EDIT_ROLES: OrgRole[] = ['owner', 'admin', 'officer'];
+export const PLAN_MANAGE_ROLES: OrgRole[] = ['owner', 'admin'];
+export const SIMULATE_ROLES: OrgRole[] = ['owner', 'admin', 'officer'];
+
+export type ClientStatus = 'active' | 'blocked' | 'archived';
+export type RiskLevel = 'low' | 'medium' | 'high';
+export type DocType = 'DUI' | 'NIT' | 'PASAPORTE' | 'OTRO';
+export type DocumentKind = 'id_front' | 'id_back' | 'proof_income' | 'contract' | 'other';
+
+export const CLIENT_STATUS_LABELS: Record<ClientStatus, string> = {
+  active: 'Activo',
+  blocked: 'Bloqueado',
+  archived: 'Archivado',
+};
+export const RISK_LABELS: Record<RiskLevel, string> = { low: 'Bajo', medium: 'Medio', high: 'Alto' };
+export const DOCUMENT_KIND_LABELS: Record<DocumentKind, string> = {
+  id_front: 'Documento de identidad (frente)',
+  id_back: 'Documento de identidad (reverso)',
+  proof_income: 'Comprobante de ingresos',
+  contract: 'Contrato',
+  other: 'Otro documento',
+};
+
+// Fila de lending_api.v_clients
+export interface ClientSummary {
+  id: string;
+  org_id: string;
+  code: string;
+  full_name: string;
+  phone: string | null;
+  email: string | null;
+  city: string | null;
+  status: ClientStatus;
+  risk_level: RiskLevel | null;
+  doc_type: DocType | null;
+  doc_masked: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ClientReference {
+  id: string;
+  name: string;
+  phone: string | null;
+  relationship: string | null;
+}
+
+export interface ClientDocument {
+  id: string;
+  kind: DocumentKind;
+  storage_path: string;
+  mime: string;
+  size_bytes: number;
+  created_at: string;
+}
+
+// Fila de lending_api.v_client_detail. `doc_number` solo viene para
+// owner/admin/officer; el resto recibe null y usa `doc_masked`.
+export interface ClientDetail extends ClientSummary {
+  address: string | null;
+  birth_date: string | null;
+  occupation: string | null;
+  employer: string | null;
+  monthly_income: string | null; // numeric(14,2): PostgREST lo entrega como número JSON
+  notes: string | null;
+  doc_number: string | null;
+  can_view_identity: boolean;
+  client_references: ClientReference[];
+  documents: ClientDocument[];
+}
+
+export interface ClientInput {
+  id?: string;
+  full_name: string;
+  phone?: string;
+  email?: string;
+  address?: string;
+  city?: string;
+  birth_date?: string;
+  occupation?: string;
+  employer?: string;
+  monthly_income?: string;
+  notes?: string;
+  risk_level?: RiskLevel | '';
+}
+
+export type PlanMethod = 'french' | 'german' | 'flat';
+export type PlanFrequency = 'weekly' | 'biweekly' | 'semimonthly' | 'monthly';
+export type FeeMode = 'deducted' | 'financed' | 'upfront';
+export type Segment = 'consumo' | 'microcredito' | 'empresa' | 'vivienda' | 'otro';
+
+export const METHOD_LABELS: Record<PlanMethod, string> = {
+  french: 'Francés (cuota fija)',
+  german: 'Alemán (capital fijo)',
+  flat: 'Flat (interés sobre el monto original)',
+};
+export const METHOD_SHORT: Record<PlanMethod, string> = { french: 'Francés', german: 'Alemán', flat: 'Flat' };
+export const FREQUENCY_LABELS: Record<PlanFrequency, string> = {
+  weekly: 'Semanal',
+  biweekly: 'Quincenal (cada 14 días)',
+  semimonthly: 'Bimensual (días 15 y último)',
+  monthly: 'Mensual',
+};
+export const FREQUENCY_UNIT: Record<PlanFrequency, string> = {
+  weekly: 'semanas',
+  biweekly: 'quincenas',
+  semimonthly: 'cuotas bimensuales',
+  monthly: 'meses',
+};
+export const FEE_MODE_LABELS: Record<FeeMode, string> = {
+  deducted: 'Descontada del desembolso',
+  financed: 'Financiada (se suma al capital)',
+  upfront: 'Pagada al inicio por el cliente',
+};
+export const SEGMENT_LABELS: Record<Segment, string> = {
+  consumo: 'Consumo',
+  microcredito: 'Microcrédito',
+  empresa: 'Empresa',
+  vivienda: 'Vivienda',
+  otro: 'Otro',
+};
+export const SEGMENTS = Object.keys(SEGMENT_LABELS) as Segment[];
+
+// Fila de lending_api.v_loan_plans. Tasas como fracción en texto ("0.36000000");
+// montos como texto con 2 decimales.
+export interface LoanPlan {
+  id: string;
+  org_id: string;
+  name: string;
+  description: string | null;
+  segment: Segment;
+  method: PlanMethod;
+  frequency: PlanFrequency;
+  annual_rate: string;
+  min_amount: string;
+  max_amount: string;
+  min_term: number;
+  max_term: number;
+  origination_fee_pct: string;
+  origination_fee_mode: FeeMode;
+  late_interest_annual: string;
+  grace_days: number | null;
+  active: boolean;
+  created_at: string;
+  updated_at: string;
+  cap_rate: string | null; // tope vigente del segmento hoy (null = no hay)
+  cap_valid_to: string | null;
+}
+
+// Lo que se manda a upsert_loan_plan (todo texto; el servidor valida).
+export interface LoanPlanInput {
+  id?: string;
+  name: string;
+  description: string;
+  segment: Segment;
+  method: PlanMethod;
+  frequency: PlanFrequency;
+  annual_rate: string; // fracción
+  min_amount: string;
+  max_amount: string;
+  min_term: string;
+  max_term: string;
+  origination_fee_pct: string; // porcentaje
+  origination_fee_mode: FeeMode;
+  late_interest_annual: string; // fracción
+  grace_days: string; // '' = usa el de la organización
+  active: boolean;
+}
+
+// Fila de lending_api.v_legal_rate_caps
+export interface LegalRateCap {
+  id: string;
+  org_id: string;
+  segment: Segment;
+  max_effective_annual_rate: string;
+  valid_from: string;
+  valid_to: string | null;
+  source: string;
+  created_at: string;
+  is_current: boolean;
+  days_to_expiry: number | null;
+}
+
+export interface ScheduleInstallment {
+  number: number;
+  due_date: string;
+  payment: string;
+  principal: string;
+  interest: string;
+  balance: string;
+}
+
+export interface LegalCapCheck {
+  segment: Segment;
+  available: boolean;
+  max_effective_annual_rate?: string;
+  valid_from?: string;
+  valid_to?: string | null;
+  within_cap?: boolean;
+  tea_plus_late?: string;
+  within_cap_with_late?: boolean;
+}
+
+// Respuesta de lending_api.preview_schedule
+export interface SchedulePreview {
+  method: PlanMethod;
+  frequency: PlanFrequency;
+  principal: string;
+  annual_rate: string;
+  term_count: number;
+  fee_pct: string;
+  fee_mode: FeeMode;
+  fee: string;
+  financed_principal: string;
+  cash_disbursed: string;
+  net_to_client: string;
+  installments: ScheduleInstallment[];
+  total_payments: string;
+  total_interest: string;
+  total_cost: string;
+  effective_annual_rate: string;
+  periods_per_year: number;
+  first_due_date: string;
+  late_interest_annual: string;
+  legal_cap: LegalCapCheck | null;
+}
