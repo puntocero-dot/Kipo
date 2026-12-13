@@ -15,7 +15,7 @@ const TABS: { key: string; label: string; href: string; icon: keyof typeof Ionic
     label: 'Más',
     href: '/creditos/mas',
     icon: 'ellipsis-horizontal-circle-outline',
-    match: (p) => /^\/creditos\/(mas|planes|tasas|simulador)/.test(p),
+    match: (p) => /^\/creditos\/(mas|planes|tasas|simulador|socios|caja)/.test(p),
   },
 ];
 

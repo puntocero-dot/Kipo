@@ -1300,3 +1300,38 @@ Migraciones `0031`–`0035`; pgTAP 40/50/60/70 (+ `00_foundation` ajustado).
     tasas son fracciones. Quincenal-mensual (`semimonthly`) exige primera fecha en
     día 15 o fin de mes.
 31. Códigos LND001 y LND011 siguen sin usar. El workflow `lending-db.yml` no cambió.
+
+#### F2 (implementada)
+
+32. **Códigos.** Se agrega `LND015` (asiento descuadrado o con menos de 2 líneas).
+    `LND001` se usa para caja insuficiente y para capital insuficiente del socio
+    (el mensaje del servidor indica cuál); `LND011` para fechas en período cerrado.
+33. **Contador `shareholder`.** El plan listaba 4 clases de contador; la restricción
+    ahora admite `shareholder` y `upsert_shareholder` lo crea al vuelo
+    (`on conflict do nothing`). `create_organization` sigue creando 4 contadores.
+34. **Lecturas.** Libro, socios, capital y gastos (`v_*`) solo los leen
+    owner/admin/auditor; `cash_position` está abierta a todo miembro. Aportes,
+    retiros, gastos y reversas son owner/admin. El rendimiento de `has_role` por
+    fila en RLS queda como candidato de F7.
+35. **Doble control y motivo.** Retiros y reversas exigen motivo. Con
+    `dual_control = true` se rechazan (LND006) hasta el flujo de aprobaciones de F4.
+36. **RPC adicionales** respecto al plan: `preview_capital_movement`,
+    `preview_expense`, `upsert_expense_account` (códigos 5110–5199) y
+    `reverse_capital_movement`/`reverse_expense`; `record_capital_movement` recibe
+    `p_reason`. Las reversas son asientos espejo con fecha del original si el
+    período está abierto, o `max(hoy, cerrado_hasta + 1)`.
+37. **Guarda de saldos con fecha.** Caja (1100) y capital por socio (3100) validan
+    el saldo mínimo acumulado desde la fecha valor en adelante, no solo el saldo
+    actual: un gasto con fecha pasada sin caja ese día se rechaza (LND001).
+    La caja en pantalla es `cash_position` a hoy (excluye asientos con fecha futura).
+38. **Documento del socio.** Se guarda enmascarado más un hash sin sal (no el número
+    completo). No se puede desactivar a un socio con capital.
+39. **Para fases siguientes.** F3 debe agregar la FK de `journal_lines.loan_id`.
+    F5 puede calcular capital-días desde `journal_lines` (3100, shareholder_id,
+    fecha del asiento).
+40. **Respaldo de plan de cuentas.** Se siembra en `create_organization` y se
+    rellena en 0036 para organizaciones existentes (idempotente).
+41. **Concurrencia.** Se probó a mano con dos sesiones reales: la segunda espera el
+    candado asesor por organización y falla con LND001. pgTAP solo verifica el
+    candado vía `pg_locks`. 0036 y 0037 se reescribieron con Write (hook sobre
+    `Edit`). El workflow `lending-db.yml` no cambió y toma las pruebas nuevas.

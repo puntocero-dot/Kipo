@@ -9,6 +9,9 @@ import { MIN_MFA_FACTORS } from '../api/mfa';
 import { CreateOrganizationCard } from '../components/CreateOrganizationCard';
 import { ErrorText, Muted } from '../components/Field';
 import { MfaCard } from '../components/MfaCard';
+import { cashPosition } from '../api/capital';
+import { formatMoney } from '../format/money';
+import { useLoad } from '../hooks/useLoad';
 import { useOrgs } from '../state/orgStore';
 import { MfaStatus, ROLE_LABELS } from '../types';
 
@@ -17,6 +20,8 @@ export function EntryScreen() {
   const { loading, error, organizations, activeOrg, selectOrg, clearActiveOrg, refresh } = useOrgs();
   const [mfaReady, setMfaReady] = useState(false);
   const [mfaKnown, setMfaKnown] = useState(false);
+  // Caja disponible (cuenta 1100); si falla, la tarjeta simplemente no se muestra.
+  const cash = useLoad(async () => (activeOrg ? cashPosition(activeOrg.id) : null), [activeOrg?.id]);
 
   const onMfaChange = useCallback((s: MfaStatus) => {
     setMfaKnown(true);
@@ -46,8 +51,14 @@ export function EntryScreen() {
             {activeOrg.country} · {activeOrg.currency} · {activeOrg.timezone}
           </Muted>
           <Muted>
-            Ya puedes llevar tus clientes, definir planes de pago, cargar las tasas máximas del BCR y simular préstamos (barra de abajo). Préstamos, pagos, socios y caja se irán habilitando por etapas.
+            Ya puedes llevar tus clientes, definir planes de pago, cargar las tasas máximas del BCR y simular préstamos (barra de abajo). También puedes registrar socios, aportes, gastos y ver la caja (Más). Préstamos y pagos se irán habilitando por etapas.
           </Muted>
+          {cash.data?.balance ? (
+            <Pressable onPress={() => router.push('/creditos/caja' as never)} accessibilityRole="link" accessibilityLabel="Caja disponible">
+              <Muted>Caja disponible</Muted>
+              <Text style={{ fontFamily: fonts.displaySemibold, fontSize: 24, color: colors.textPrimary }}>{formatMoney(cash.data.balance)}</Text>
+            </Pressable>
+          ) : null}
           <SecondaryButton label="Clientes" onPress={() => router.push('/creditos/clientes')} />
           <SecondaryButton label="Planes de pago y tasas máximas" onPress={() => router.push('/creditos/mas')} />
           {organizations.length > 1 && <SecondaryButton label="Cambiar de organización" onPress={clearActiveOrg} />}

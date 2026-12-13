@@ -16,6 +16,7 @@ export const LND_MESSAGES: Record<string, string> = {
   LND011: 'La fecha cae en un período ya cerrado.',
   LND012: 'Este registro es de solo anexado: no se edita ni se borra.',
   LND013: 'Alcanzaste el máximo de organizaciones que puedes crear.',
+  LND015: 'El asiento contable no cuadra (débitos distintos de créditos).',
   LND014: 'Tu cuenta no está autorizada para crear organizaciones de crédito.',
 };
 
@@ -35,7 +36,7 @@ export class LendingError extends Error {
 
 const CODE_RE = /\bLND\d{3}\b/;
 const CODE_PREFIX_RE = /^.*?\bLND\d{3}:\s*/s;
-const DETAIL_CODES = new Set(['LND006', 'LND010']);
+const DETAIL_CODES = new Set(['LND001', 'LND006', 'LND010']);
 
 interface PostgrestLikeError {
   message?: string;

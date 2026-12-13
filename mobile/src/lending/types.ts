@@ -61,6 +61,9 @@ export interface MfaStatus {
 export const CLIENT_EDIT_ROLES: OrgRole[] = ['owner', 'admin', 'officer'];
 export const PLAN_MANAGE_ROLES: OrgRole[] = ['owner', 'admin'];
 export const SIMULATE_ROLES: OrgRole[] = ['owner', 'admin', 'officer'];
+// Socios, aportes, retiros y gastos: registrar = owner/admin; leer = también auditor.
+export const CAPITAL_MANAGE_ROLES: OrgRole[] = ['owner', 'admin'];
+export const CAPITAL_READ_ROLES: OrgRole[] = ['owner', 'admin', 'auditor'];
 
 export type ClientStatus = 'active' | 'blocked' | 'archived';
 export type RiskLevel = 'low' | 'medium' | 'high';
@@ -283,4 +286,143 @@ export interface SchedulePreview {
   first_due_date: string;
   late_interest_annual: string;
   legal_cap: LegalCapCheck | null;
+}
+
+
+// ---------------------------------------------------------------------------
+// F2: socios, capital, gastos y caja. Montos siempre como texto.
+// ---------------------------------------------------------------------------
+export type ShareholderStatus = 'active' | 'inactive';
+
+// Fila de lending_api.v_shareholders
+export interface Shareholder {
+  id: string;
+  org_id: string;
+  code: string;
+  full_name: string;
+  doc_type: DocType | null;
+  doc_masked: string | null;
+  phone: string | null;
+  email: string | null;
+  joined_on: string | null;
+  status: ShareholderStatus;
+  notes: string | null;
+  capital_balance: string;
+  contributed_total: string;
+  withdrawn_total: string;
+  movements_count: number;
+  last_movement_on: string | null;
+  share_pct: string; // porcentaje (0–100) con 4 decimales
+}
+
+export interface ShareholderInput {
+  id?: string;
+  full_name: string;
+  phone?: string;
+  email?: string;
+  joined_on?: string;
+  status?: ShareholderStatus;
+  notes?: string;
+  doc_type?: DocType | '';
+  doc_number?: string;
+}
+
+export type CapitalKind = 'contribution' | 'withdrawal';
+export const CAPITAL_KIND_LABELS: Record<string, string> = {
+  contribution: 'Aporte',
+  withdrawal: 'Retiro',
+  dividend_reinvested: 'Dividendo reinvertido',
+};
+export const PAYMENT_METHOD_LABELS: Record<string, string> = {
+  cash: 'Efectivo',
+  transfer: 'Transferencia',
+  check: 'Cheque',
+  other: 'Otro',
+};
+
+// Fila de lending_api.v_capital_movements
+export interface CapitalMovement {
+  id: string;
+  org_id: string;
+  shareholder_id: string;
+  shareholder_code: string;
+  shareholder_name: string;
+  kind: string;
+  amount: string;
+  signed_amount: string;
+  value_date: string;
+  method: string | null;
+  reference: string | null;
+  reason: string | null;
+  entry_number: number;
+  reverses_id: string | null;
+  is_reversal: boolean;
+  is_reversed: boolean;
+  created_at: string;
+  created_by_name: string | null;
+}
+
+export interface CapitalPreview {
+  ok: boolean;
+  problem_code: string | null;
+  problem: string | null;
+  kind: string;
+  amount: string;
+  value_date: string;
+  cash_before: string;
+  cash_after: string;
+  capital_before: string;
+  capital_after: string;
+  share_pct_before: string;
+  share_pct_after: string;
+}
+
+export interface ExpenseAccount {
+  id: string;
+  code: string;
+  name: string;
+  system: boolean;
+  active: boolean;
+}
+
+// Fila de lending_api.v_expenses
+export interface Expense {
+  id: string;
+  org_id: string;
+  account_id: string;
+  account_code: string;
+  account_name: string;
+  amount: string;
+  signed_amount: string;
+  value_date: string;
+  description: string;
+  supplier: string | null;
+  reason: string | null;
+  entry_number: number;
+  reverses_id: string | null;
+  is_reversal: boolean;
+  is_reversed: boolean;
+  created_at: string;
+  created_by_name: string | null;
+}
+
+export interface ExpensePreview {
+  ok: boolean;
+  problem_code: string | null;
+  problem: string | null;
+  amount: string;
+  value_date: string;
+  account: { id: string; code: string; name: string };
+  cash_before: string;
+  cash_after: string;
+}
+
+export interface CashPosition {
+  as_of: string;
+  from: string;
+  balance: string;
+  opening: string;
+  inflows: string;
+  outflows: string;
+  by_source: { source_type: string; inflows: string; outflows: string }[];
 }

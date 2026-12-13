@@ -16,8 +16,12 @@ interface Item {
 
 export function MoreScreen() {
   const router = useRouter();
-  const { canSimulate } = useActiveOrg();
+  const { canSimulate, canReadCapital } = useActiveOrg();
   const items: Item[] = [
+    ...(canReadCapital
+      ? [{ icon: 'people-outline', label: 'Socios', description: 'Capital, aportes y retiros por socio', href: '/creditos/socios' } as Item]
+      : []),
+    { icon: 'wallet-outline', label: 'Caja y gastos', description: 'Saldo de caja, entradas, salidas y gastos', href: '/creditos/caja' },
     { icon: 'calendar-outline', label: 'Planes de pago', description: 'Método, frecuencia, tasa, comisión y mora', href: '/creditos/planes' },
     { icon: 'shield-checkmark-outline', label: 'Tasas máximas', description: 'Topes legales del BCR por segmento', href: '/creditos/tasas' },
     ...(canSimulate
