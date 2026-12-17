@@ -41,6 +41,8 @@ function dbTransactionToApp(row: any, cats: CategoryMaps): Transaction {
     confidence: row.metadata?.confidence,
     accountId: row.account_id,
     budgetId: row.budget_id ?? null,
+    reminderId: row.reminder_id ?? null,
+    dueDate: row.due_date ?? null,
   };
 }
 
@@ -52,6 +54,9 @@ function dbAccountToApp(row: any): Account {
     bankName: row.bank_name,
     lastFour: row.last_four,
     currency: row.currency,
+    rewardType: row.reward_type ?? 'ninguno',
+    rewardRate: row.reward_rate !== null && row.reward_rate !== undefined ? Number(row.reward_rate) : 0,
+    pointValue: row.point_value !== null && row.point_value !== undefined ? Number(row.point_value) : null,
   };
 }
 
@@ -116,7 +121,7 @@ export function SupabaseKipoProvider({ familyId, membershipId, children }: Props
       supabase!.from('users').select('id, display_name, role, email, status, accent_color').eq('family_id', familyId),
       supabase!
         .from('transactions')
-        .select('id, user_id, type, amount, currency, category_id, merchant, description, raw_text, source, status, occurred_at, metadata, account_id, budget_id')
+        .select('id, user_id, type, amount, currency, category_id, merchant, description, raw_text, source, status, occurred_at, metadata, account_id, budget_id, reminder_id, due_date')
         .eq('family_id', familyId)
         .order('occurred_at', { ascending: false }),
       supabase!.from('budgets').select('id, name, category_kind, amount_limit, alert_threshold_pct').eq('family_id', familyId),
@@ -125,7 +130,7 @@ export function SupabaseKipoProvider({ familyId, membershipId, children }: Props
         .select('id, name, amount, recurrence, next_due_date, notify_days_before, is_active, category_id, account_id, last_paid_amount, last_paid_at, last_paid_transaction_id')
         .eq('family_id', familyId),
       supabase!.from('categorization_rules').select('id, keyword, category_id').eq('family_id', familyId),
-      supabase!.from('accounts').select('id, name, type, bank_name, last_four, currency').eq('family_id', familyId),
+      supabase!.from('accounts').select('id, name, type, bank_name, last_four, currency, reward_type, reward_rate, point_value').eq('family_id', familyId),
       supabase!.from('savings_goals').select('id, name, target_amount, saved_amount, account_id, target_date, is_active').eq('family_id', familyId),
     ]);
 
@@ -259,7 +264,7 @@ export function SupabaseKipoProvider({ familyId, membershipId, children }: Props
             occurred_at: draft.occurredAt,
             metadata: { confidence: draft.confidence },
           })
-          .select('id, user_id, type, amount, currency, category_id, merchant, description, raw_text, source, status, occurred_at, metadata, account_id, budget_id')
+          .select('id, user_id, type, amount, currency, category_id, merchant, description, raw_text, source, status, occurred_at, metadata, account_id, budget_id, reminder_id, due_date')
           .single();
 
         if (!error && data) {
@@ -297,6 +302,8 @@ export function SupabaseKipoProvider({ familyId, membershipId, children }: Props
       if (patch.occurredAt !== undefined) dbPatch.occurred_at = patch.occurredAt;
       if (patch.accountId !== undefined) dbPatch.account_id = patch.accountId;
       if (patch.budgetId !== undefined) dbPatch.budget_id = patch.budgetId;
+      if (patch.reminderId !== undefined) dbPatch.reminder_id = patch.reminderId;
+      if (patch.dueDate !== undefined) dbPatch.due_date = patch.dueDate;
       if (patch.groupSlug !== undefined || patch.subSlug !== undefined) {
         const tx = state.transactions.find((t) => t.id === id);
         dbPatch.category_id = categoryIdFor(
@@ -543,6 +550,9 @@ export function SupabaseKipoProvider({ familyId, membershipId, children }: Props
       const now = new Date().toISOString();
       const txId = Crypto.randomUUID();
       const resolvedAccountId = accountId ?? reminder.accountId ?? null;
+      // La fecha de pago establecida del ciclo que se está pagando — se
+      // guarda en el gasto ANTES de avanzar nextDueDate al siguiente ciclo.
+      const dueDate = reminder.nextDueDate;
       const nextDueDate = shiftByRecurrence(reminder.nextDueDate, reminder.recurrence, 1);
       const isActive = reminder.recurrence === 'unico' ? false : reminder.isActive;
 
@@ -564,6 +574,8 @@ export function SupabaseKipoProvider({ familyId, membershipId, children }: Props
             status: 'confirmado',
             occurredAt: now,
             accountId: resolvedAccountId,
+            reminderId: id,
+            dueDate,
           },
           ...prev.transactions,
         ],
@@ -587,6 +599,8 @@ export function SupabaseKipoProvider({ familyId, membershipId, children }: Props
             source: 'recurrente',
             status: 'confirmado',
             occurred_at: now,
+            reminder_id: id,
+            due_date: dueDate,
           }),
           supabase!
             .from('reminders')
@@ -792,14 +806,44 @@ export function SupabaseKipoProvider({ familyId, membershipId, children }: Props
             bank_name: account.bankName,
             last_four: account.lastFour,
             currency: account.currency,
+            reward_type: account.rewardType ?? 'ninguno',
+            reward_rate: account.rewardRate ?? 0,
+            point_value: account.pointValue ?? null,
           })
-          .select('id, name, type, bank_name, last_four, currency')
+          .select('id, name, type, bank_name, last_four, currency, reward_type, reward_rate, point_value')
           .single();
         if (data) setState((prev) => ({ ...prev, accounts: [...prev.accounts, dbAccountToApp(data)] }));
         else if (error) notify('No se pudo agregar la cuenta', error.message);
       })();
     },
     [familyId],
+  );
+
+  const updateAccount = useCallback(
+    (id: string, patch: Partial<Omit<Account, 'id'>>) => {
+      const previous = state.accounts.find((a) => a.id === id);
+      setState((prev) => ({ ...prev, accounts: prev.accounts.map((a) => (a.id === id ? { ...a, ...patch } : a)) }));
+      const dbPatch: Record<string, unknown> = {};
+      if (patch.name !== undefined) dbPatch.name = patch.name;
+      if (patch.type !== undefined) dbPatch.type = patch.type;
+      if (patch.bankName !== undefined) dbPatch.bank_name = patch.bankName;
+      if (patch.lastFour !== undefined) dbPatch.last_four = patch.lastFour;
+      if (patch.rewardType !== undefined) dbPatch.reward_type = patch.rewardType;
+      if (patch.rewardRate !== undefined) dbPatch.reward_rate = patch.rewardRate;
+      if (patch.pointValue !== undefined) dbPatch.point_value = patch.pointValue;
+      if (Object.keys(dbPatch).length === 0) return;
+      supabase!
+        .from('accounts')
+        .update(dbPatch)
+        .eq('id', id)
+        .then(({ error }) => {
+          if (error) {
+            if (previous) setState((prev) => ({ ...prev, accounts: prev.accounts.map((a) => (a.id === id ? previous : a)) }));
+            notify('No se pudo guardar la cuenta', error.message);
+          }
+        });
+    },
+    [state.accounts],
   );
 
   const removeAccount = useCallback(
@@ -915,6 +959,7 @@ export function SupabaseKipoProvider({ familyId, membershipId, children }: Props
       setMemberStatus,
       addCustomCategory,
       addAccount,
+      updateAccount,
       removeAccount,
       addSavingsGoal,
       contributeSavingsGoal,
@@ -946,6 +991,7 @@ export function SupabaseKipoProvider({ familyId, membershipId, children }: Props
       setMemberStatus,
       addCustomCategory,
       addAccount,
+      updateAccount,
       removeAccount,
       addSavingsGoal,
       contributeSavingsGoal,

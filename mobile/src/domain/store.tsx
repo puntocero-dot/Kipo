@@ -197,6 +197,8 @@ export function KipoProvider({ children }: { children: React.ReactNode }) {
           status: 'confirmado',
           occurredAt: now,
           accountId: accountId ?? reminder.accountId ?? null,
+          reminderId: reminder.id,
+          dueDate: reminder.nextDueDate,
         };
         const reminders = prev.reminders.map((r) =>
           r.id === id
@@ -277,6 +279,10 @@ export function KipoProvider({ children }: { children: React.ReactNode }) {
     setState((prev) => ({ ...prev, accounts: [...prev.accounts, { ...account, id: makeId('acc') }] }));
   }, []);
 
+  const updateAccount = useCallback((id: string, patch: Partial<Omit<Account, 'id'>>) => {
+    setState((prev) => ({ ...prev, accounts: prev.accounts.map((a) => (a.id === id ? { ...a, ...patch } : a)) }));
+  }, []);
+
   const removeAccount = useCallback((id: string) => {
     setState((prev) => ({ ...prev, accounts: prev.accounts.filter((a) => a.id !== id) }));
   }, []);
@@ -330,6 +336,7 @@ export function KipoProvider({ children }: { children: React.ReactNode }) {
       setMemberStatus,
       addCustomCategory,
       addAccount,
+      updateAccount,
       removeAccount,
       addSavingsGoal,
       contributeSavingsGoal,
@@ -360,6 +367,7 @@ export function KipoProvider({ children }: { children: React.ReactNode }) {
       setMemberStatus,
       addCustomCategory,
       addAccount,
+      updateAccount,
       removeAccount,
       addSavingsGoal,
       contributeSavingsGoal,

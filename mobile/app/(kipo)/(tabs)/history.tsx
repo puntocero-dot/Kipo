@@ -3,6 +3,7 @@ import React, { useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SelectField } from '../../../src/components/SelectField';
 import { TabScreenGuard } from '../../../src/components/TabScreenGuard';
+import { TransactionDetailSheet } from '../../../src/components/TransactionDetailSheet';
 import { TransactionRow } from '../../../src/components/TransactionRow';
 import { Card, EmptyState, Screen } from '../../../src/components/ui';
 import { GROUP_LABELS, GROUP_ORDER, categoryColor } from '../../../src/domain/categories';
@@ -18,6 +19,11 @@ export default function HistoryScreen() {
   const [memberFilter, setMemberFilter] = useState<string | null>(null);
   const [monthFilter, setMonthFilter] = useState<string | null>(null);
   const [query, setQuery] = useState('');
+  // 'none' = movimientos sin método de pago registrado, para completarlos.
+  const [accountFilter, setAccountFilter] = useState<string | null>(null);
+  const [detailTxId, setDetailTxId] = useState<string | null>(null);
+  const accountsById = useMemo(() => new Map(state.accounts.map((a) => [a.id, a])), [state.accounts]);
+  const remindersById = useMemo(() => new Map(state.reminders.map((r) => [r.id, r])), [state.reminders]);
 
   const years = useMemo(() => availableYears(state.transactions), [state.transactions]);
   const months = useMemo(() => availableMonths(state.transactions), [state.transactions]);
@@ -27,13 +33,14 @@ export default function HistoryScreen() {
       .filter((t) => (groupFilter ? t.groupSlug === groupFilter : true))
       .filter((t) => (memberFilter ? t.userId === memberFilter : true))
       .filter((t) => (monthFilter ? monthKey(t.occurredAt).startsWith(monthFilter) : true))
+      .filter((t) => (accountFilter === null ? true : accountFilter === 'none' ? !t.accountId : t.accountId === accountFilter))
       .filter((t) => {
         if (!query.trim()) return true;
         const haystack = `${t.description} ${t.merchant ?? ''} ${t.rawText ?? ''}`.toLowerCase();
         return haystack.includes(query.trim().toLowerCase());
       })
       .sort((a, b) => new Date(b.occurredAt).getTime() - new Date(a.occurredAt).getTime());
-  }, [state.transactions, groupFilter, memberFilter, monthFilter, query]);
+  }, [state.transactions, groupFilter, memberFilter, monthFilter, accountFilter, query]);
 
   // Agrupa por día real (Hoy / Ayer / 12 sep) — así el historial se lee como
   // lo que es, un registro cronológico, no una lista plana sin contexto.
@@ -100,6 +107,19 @@ export default function HistoryScreen() {
         />
       </View>
 
+      {state.accounts.length > 0 && (
+        <SelectField
+          label="Método de pago"
+          value={accountFilter}
+          onChange={setAccountFilter}
+          options={[
+            { value: null, label: 'Todos' },
+            { value: 'none' as string | null, label: 'Sin método de pago' },
+            ...state.accounts.map((a) => ({ value: a.id as string | null, label: a.lastFour ? `${a.name} ••${a.lastFour}` : a.name })),
+          ]}
+        />
+      )}
+
       {filtered.length === 0 ? (
         <Card>
           <EmptyState message="No hay movimientos que coincidan con los filtros." />
@@ -114,7 +134,10 @@ export default function HistoryScreen() {
                   key={t.id}
                   transaction={t}
                   memberName={memberName(t.userId)}
+                  account={t.accountId ? accountsById.get(t.accountId) : null}
+                  reminder={t.reminderId ? remindersById.get(t.reminderId) : null}
                   showTime
+                  onPress={() => setDetailTxId(t.id)}
                   onDelete={() =>
                     confirmAction(
                       'Eliminar movimiento',
@@ -129,6 +152,7 @@ export default function HistoryScreen() {
           </View>
         ))
       )}
+      <TransactionDetailSheet transactionId={detailTxId} onClose={() => setDetailTxId(null)} />
     </Screen>
     </TabScreenGuard>
   );

@@ -119,12 +119,28 @@ export function computeUpcomingReminders(reminders: Reminder[], withinDays = 7, 
   const limit = new Date(reference);
   limit.setDate(limit.getDate() + withinDays);
   return reminders
-    .filter((r) => r.isActive && new Date(r.nextDueDate) <= limit)
-    .sort((a, b) => new Date(a.nextDueDate).getTime() - new Date(b.nextDueDate).getTime());
+    .filter((r) => r.isActive && parseDay(r.nextDueDate) <= limit)
+    .sort((a, b) => parseDay(a.nextDueDate).getTime() - parseDay(b.nextDueDate).getTime());
+}
+
+// Una fecha "solo día" ('2026-12-15', como next_due_date/due_date) se
+// interpreta como medianoche LOCAL. `new Date('2026-12-15')` la toma como
+// medianoche UTC, que en El Salvador/Guatemala (UTC-6) es el 14 a las 6 p.m.
+// — por eso "Vence en N días" salía un día corto y la fecha se veía un día
+// antes. Timestamps completos (occurredAt) pasan tal cual.
+export function parseDay(iso: string): Date {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(iso);
+}
+
+// Date → '2026-12-15' en hora LOCAL (no toISOString, que es UTC).
+export function toDayKey(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 export function daysUntil(dateIso: string, reference = new Date()): number {
-  const ms = new Date(dateIso).setHours(0, 0, 0, 0) - new Date(reference).setHours(0, 0, 0, 0);
+  const ms = parseDay(dateIso).setHours(0, 0, 0, 0) - new Date(reference).setHours(0, 0, 0, 0);
   return Math.round(ms / (1000 * 60 * 60 * 24));
 }
 
@@ -132,7 +148,7 @@ export function daysUntil(dateIso: string, reference = new Date()): number {
 // adelante (al marcarlo pagado) o hacia atrás (al deshacer un pago) — 'unico'
 // no se mueve, ese recordatorio no se repite.
 export function shiftByRecurrence(dateIso: string, recurrence: Reminder['recurrence'], direction: 1 | -1 = 1): string {
-  const d = new Date(dateIso);
+  const d = parseDay(dateIso);
   switch (recurrence) {
     case 'semanal':
       d.setDate(d.getDate() + 7 * direction);
@@ -149,8 +165,16 @@ export function shiftByRecurrence(dateIso: string, recurrence: Reminder['recurre
     case 'unico':
       break;
   }
-  return d.toISOString().slice(0, 10);
+  return toDayKey(d);
 }
+
+export const RECURRENCE_LABEL: Record<Reminder['recurrence'], string> = {
+  semanal: 'Semanal',
+  quincenal: 'Quincenal',
+  mensual: 'Mensual',
+  anual: 'Anual',
+  unico: 'Pago único',
+};
 
 export function groupLabel(groupSlug: string | null): string {
   if (!groupSlug) return 'Sin categorizar';
@@ -164,13 +188,28 @@ const MONTH_NAMES_SHORT = [
 // "Hoy" / "Ayer" / "12 sep" (o "12 sep 2025" si no es el año en curso) — para
 // agrupar el historial por día real, no solo mostrar una lista plana.
 export function formatDayLabel(iso: string, reference = new Date()): string {
-  const d = new Date(iso);
+  const d = parseDay(iso);
   const startOf = (date: Date) => new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
   const diffDays = Math.round((startOf(reference) - startOf(d)) / 86400000);
   if (diffDays === 0) return 'Hoy';
   if (diffDays === 1) return 'Ayer';
   const day = `${d.getDate()} ${MONTH_NAMES_SHORT[d.getMonth()]}`;
   return d.getFullYear() === reference.getFullYear() ? day : `${day} ${d.getFullYear()}`;
+}
+
+// "15 dic" (o "15 dic 2025" si no es el año en curso) — siempre la fecha,
+// sin "Hoy"/"Ayer", para fechas de vencimiento.
+export function formatShortDate(iso: string, reference = new Date()): string {
+  const d = parseDay(iso);
+  const day = `${d.getDate()} ${MONTH_NAMES_SHORT[d.getMonth()]}`;
+  return d.getFullYear() === reference.getFullYear() ? day : `${day} ${d.getFullYear()}`;
+}
+
+// Compara el día en que se pagó contra la fecha de pago establecida.
+export function paymentTiming(dueDate: string, paidAt: string): { label: string; tone: 'good' | 'warning' } {
+  const late = -daysUntil(dueDate, parseDay(paidAt));
+  if (late <= 0) return { label: late === 0 ? 'pagado el día de vencimiento' : `pagado ${-late} día${late === -1 ? '' : 's'} antes`, tone: 'good' };
+  return { label: `pagado con ${late} día${late === 1 ? '' : 's'} de atraso`, tone: 'warning' };
 }
 
 // "3:45 p.m."

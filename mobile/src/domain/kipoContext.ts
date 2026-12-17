@@ -56,6 +56,9 @@ export interface KipoContextValue {
   // la familia podría (mismo círculo de confianza que el resto).
   addCustomCategory: (input: { groupSlug: string; label: string }) => void;
   addAccount: (account: Omit<Account, 'id'>) => void;
+  // Editar una cuenta existente — hoy sobre todo para configurar las
+  // recompensas (cashback/puntos) de una tarjeta ya creada.
+  updateAccount: (id: string, patch: Partial<Omit<Account, 'id'>>) => void;
   removeAccount: (id: string) => void;
   addSavingsGoal: (goal: Omit<SavingsGoal, 'id' | 'savedAmount'>) => void;
   contributeSavingsGoal: (id: string, amount: number) => void;
