@@ -126,6 +126,12 @@ create table accounts (
   bank_name     text, -- solo aplica a debito/credito; null en efectivo
   last_four     text, -- últimos 4 dígitos de la tarjeta, si aplica
   currency      text not null default 'USD',
+  -- Recompensas de tarjeta de crédito (0040): reward_rate es % si
+  -- reward_type = 'cashback', o puntos/millas por cada $1 si es
+  -- 'puntos'/'millas'. point_value (opcional) = $ por punto/milla.
+  reward_type   text not null default 'ninguno' check (reward_type in ('ninguno', 'cashback', 'puntos', 'millas')),
+  reward_rate   numeric(7,3) not null default 0 check (reward_rate >= 0 and reward_rate <= 100),
+  point_value   numeric(10,5) check (point_value is null or point_value >= 0),
   created_at    timestamptz not null default now()
 );
 
@@ -143,6 +149,11 @@ create table transactions (
   -- FK agregada más abajo (alter table) porque `budgets` se define después
   -- de `transactions` en este archivo.
   budget_id       uuid,
+  -- Pago fijo del que viene este movimiento (0040) y la fecha de pago
+  -- establecida del ciclo que se pagó — ver markReminderPaid. FK agregada
+  -- más abajo (alter table) porque `reminders` se define después.
+  reminder_id     uuid,
+  due_date        date,
   type            text not null default 'gasto' check (type in ('gasto', 'ingreso')),
   amount          numeric(12,2) not null check (amount >= 0),
   currency        text not null default 'USD',
@@ -223,6 +234,10 @@ create table reminders (
 );
 
 create index idx_reminders_upcoming on reminders (family_id, next_due_date) where is_active;
+
+alter table transactions add constraint transactions_reminder_id_fkey
+  foreign key (reminder_id) references reminders(id) on delete set null;
+create index idx_transactions_reminder on transactions (reminder_id) where reminder_id is not null;
 
 -- ---------------------------------------------------------------------------
 -- Metas de ahorro (ej. "Viaje a Guatemala"): monto meta, cuánto se lleva

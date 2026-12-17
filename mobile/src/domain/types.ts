@@ -49,9 +49,20 @@ export interface Transaction {
   // viaje familiar sigue reportando como "Gasolina" pero cuenta contra
   // "Vacaciones familiares" en vez del presupuesto normal de gasolina).
   budgetId?: string | null;
+  // Pago fijo (Reminder) del que viene este movimiento — lo pone
+  // markReminderPaid, o el usuario al ligarlo a mano desde el detalle del
+  // movimiento. Da la frecuencia (mensual/quincenal/anual/único) que se
+  // muestra en la fila.
+  reminderId?: string | null;
+  // Fecha de pago establecida (solo día, ISO) del ciclo que este movimiento
+  // pagó — se compara contra occurredAt para "a tiempo"/"con atraso".
+  dueDate?: string | null;
 }
 
 export type AccountType = 'efectivo' | 'debito' | 'credito' | 'ahorros';
+
+// Qué devuelve una tarjeta por cada compra — ver src/domain/rewards.ts.
+export type RewardType = 'ninguno' | 'cashback' | 'puntos' | 'millas';
 
 export interface Account {
   id: string;
@@ -60,6 +71,14 @@ export interface Account {
   bankName: string | null;
   lastFour: string | null;
   currency: string;
+  // Opcionales para no romper cuentas existentes/locales: ausente = 'ninguno'.
+  rewardType?: RewardType;
+  // % si rewardType = 'cashback' (1.5 = 1.5%); puntos/millas por cada $1 si
+  // es 'puntos'/'millas'.
+  rewardRate?: number;
+  // $ que vale cada punto/milla (ej. 0.01) — opcional, sin él solo se
+  // muestran puntos, sin equivalente en dinero.
+  pointValue?: number | null;
 }
 
 export interface SavingsGoal {

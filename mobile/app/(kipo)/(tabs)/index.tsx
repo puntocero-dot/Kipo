@@ -8,11 +8,13 @@ import { DonutChart } from '../../../src/components/DonutChart';
 import { MonthlyTrendChart } from '../../../src/components/MonthlyTrendChart';
 import { SelectField } from '../../../src/components/SelectField';
 import { TabScreenGuard } from '../../../src/components/TabScreenGuard';
+import { TransactionDetailSheet } from '../../../src/components/TransactionDetailSheet';
 import { TransactionRow } from '../../../src/components/TransactionRow';
 import { Card, EmptyState, Screen, SectionTitle } from '../../../src/components/ui';
 import { useAccentColor } from '../../../src/domain/accentStore';
 import { useAuth } from '../../../src/domain/authStore';
 import { isSupabaseConfigured } from '../../../src/lib/supabase';
+import { computeRewardsSummary } from '../../../src/domain/rewards';
 import {
   availableMonths,
   availableYears,
@@ -22,6 +24,7 @@ import {
   computeMonthSummary,
   computeUpcomingReminders,
   daysUntil,
+  formatShortDate,
   monthKey,
 } from '../../../src/domain/selectors';
 import { useKipo } from '../../../src/domain/store';
@@ -78,6 +81,15 @@ export default function DashboardScreen() {
         .slice(0, 6),
     [state.transactions, monthKeySel],
   );
+
+  const accountsById = useMemo(() => new Map(state.accounts.map((a) => [a.id, a])), [state.accounts]);
+  const remindersById = useMemo(() => new Map(state.reminders.map((r) => [r.id, r])), [state.reminders]);
+  const [detailTxId, setDetailTxId] = useState<string | null>(null);
+  const rewards = useMemo(
+    () => computeRewardsSummary(state.accounts, state.transactions, (t) => monthKey(t.occurredAt).startsWith(monthKeySel)),
+    [state.accounts, state.transactions, monthKeySel],
+  );
+  const hasCreditCard = state.accounts.some((a) => a.type === 'credito');
 
   const auth = isSupabaseConfigured ? useAuth() : null;
   const memberName = (id: string) => state.members.find((m) => m.id === id)?.name;
@@ -184,7 +196,7 @@ export default function DashboardScreen() {
                   <View style={[styles.reminderDot, urgent && { backgroundColor: colors.critical }]} />
                   <Text style={styles.reminderName}>{r.name}</Text>
                   <Text style={[styles.reminderDue, urgent && { color: colors.critical }]}>
-                    {d <= 0 ? 'Vence hoy' : `Vence en ${d} día${d === 1 ? '' : 's'}`}
+                    {d < 0 ? `Vencido (${formatShortDate(r.nextDueDate)})` : d === 0 ? 'Vence hoy' : `${formatShortDate(r.nextDueDate)} · en ${d} día${d === 1 ? '' : 's'}`}
                     {r.amount ? ` · $${r.amount}` : ''}
                   </Text>
                 </View>
@@ -209,10 +221,60 @@ export default function DashboardScreen() {
             <EmptyState icon="document-text-outline" message="Aún no hay movimientos registrados." />
           ) : (
             latest.map((t) => (
-              <TransactionRow key={t.id} transaction={t} memberName={memberName(t.userId)} />
+              <TransactionRow
+                key={t.id}
+                transaction={t}
+                memberName={memberName(t.userId)}
+                account={t.accountId ? accountsById.get(t.accountId) : null}
+                reminder={t.reminderId ? remindersById.get(t.reminderId) : null}
+                onPress={() => setDetailTxId(t.id)}
+              />
             ))
           )}
         </Card>
+
+        {(rewards.cards.length > 0 || hasCreditCard) && (
+          <Card>
+            <SectionTitle
+              icon="sparkles-outline"
+              right={
+                <Pressable style={styles.linkRow} onPress={() => router.push('/accounts')}>
+                  <Text style={styles.link}>Tarjetas</Text>
+                  <Ionicons name="chevron-forward" size={14} color={colors.primary} />
+                </Pressable>
+              }
+            >
+              Recompensas {wholeYear ? `de ${selectedDate.getFullYear()}` : 'del mes'}
+            </SectionTitle>
+            {rewards.cards.length === 0 ? (
+              <EmptyState icon="sparkles-outline" message="Configura el cashback o los puntos de tus tarjetas de crédito para ver cuánto te devuelven." />
+            ) : (
+              <>
+                {rewards.cards.map((line) => (
+                  <View key={line.account.id} style={styles.rewardRow}>
+                    <Text style={styles.reminderName} numberOfLines={1}>{line.account.name}</Text>
+                    <Text style={styles.rewardValue}>
+                      {line.account.rewardType === 'cashback' || line.points === 0
+                        ? `+$${line.dollars.toFixed(2)}`
+                        : `+${Math.round(line.points).toLocaleString('es')} ${line.account.rewardType === 'millas' ? 'millas' : 'pts'}${line.dollars > 0 ? ` (~$${line.dollars.toFixed(2)})` : ''}`}
+                    </Text>
+                  </View>
+                ))}
+                {rewards.missedDollars >= 0.01 && rewards.bestCard && (
+                  <Text style={styles.rewardHint}>
+                    Pagaste ${rewards.nonRewardSpend.toFixed(0)} con efectivo/débito: con {rewards.bestCard.name} habrías ganado hasta ~${rewards.missedDollars.toFixed(2)} más.
+                  </Text>
+                )}
+              </>
+            )}
+            {rewards.unknownMethodCount > 0 && (
+              <Text style={styles.rewardHint}>
+                {rewards.unknownMethodCount} gasto{rewards.unknownMethodCount === 1 ? '' : 's'} sin método de pago — tócalos en "Últimos movimientos" para indicar con qué pagaste.
+              </Text>
+            )}
+          </Card>
+        )}
+        <TransactionDetailSheet transactionId={detailTxId} onClose={() => setDetailTxId(null)} />
       </Screen>
     </TabScreenGuard>
   );
@@ -243,6 +305,9 @@ const styles = StyleSheet.create({
   reminderDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: colors.gold },
   reminderName: { flex: 1, fontFamily: fonts.bodySemibold, fontSize: 14, color: colors.textPrimary },
   reminderDue: { fontFamily: fonts.bodyMedium, fontSize: 13, color: colors.textSecondary },
+  rewardRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs, paddingVertical: 6 },
+  rewardValue: { fontFamily: fonts.displaySemibold, fontSize: 14, color: colors.gold, fontVariant: ['tabular-nums'] },
+  rewardHint: { fontFamily: fonts.body, fontSize: 12, color: colors.textSecondary, marginTop: spacing.xs },
   linkRow: { flexDirection: 'row', alignItems: 'center', gap: 2 },
   link: { color: colors.primary, fontFamily: fonts.bodySemibold, fontSize: 13 },
 });

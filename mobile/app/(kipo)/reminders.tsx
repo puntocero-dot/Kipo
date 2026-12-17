@@ -4,7 +4,8 @@ import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { CategoryPickerModal } from '../../src/components/CategoryPickerModal';
 import { Card, EmptyState, PrimaryButton, Screen, SectionTitle } from '../../src/components/ui';
 import { findCategory } from '../../src/domain/categories';
-import { daysUntil, formatDayLabel } from '../../src/domain/selectors';
+import { RECURRENCE_LABEL, daysUntil, formatDayLabel, formatShortDate, toDayKey } from '../../src/domain/selectors';
+import { formatAccount } from '../../src/domain/rewards';
 import { useKipo } from '../../src/domain/store';
 import { confirmAction, notify } from '../../src/lib/confirm';
 import type { Reminder } from '../../src/domain/types';
@@ -27,6 +28,7 @@ export default function RemindersScreen() {
   const [groupSlug, setGroupSlug] = useState<string | null>(null);
   const [subSlug, setSubSlug] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [newAccountId, setNewAccountId] = useState<string | null>(null);
 
   const [payingId, setPayingId] = useState<string | null>(null);
   const [payAmount, setPayAmount] = useState('');
@@ -38,7 +40,18 @@ export default function RemindersScreen() {
     () => [...state.reminders].sort((a, b) => new Date(a.nextDueDate).getTime() - new Date(b.nextDueDate).getTime()),
     [state.reminders],
   );
-  const accountName = (id: string | null) => state.accounts.find((a) => a.id === id)?.name;
+  const accountName = (id: string | null) => {
+    const a = state.accounts.find((acc) => acc.id === id);
+    return a ? formatAccount(a) : undefined;
+  };
+  // Vista previa de la fecha de pago que se va a guardar.
+  const previewDue = (() => {
+    const days = parseInt(dueInDays, 10);
+    if (Number.isNaN(days) || days < 0) return null;
+    const d = new Date();
+    d.setDate(d.getDate() + days);
+    return toDayKey(d);
+  })();
 
   const submit = () => {
     const days = parseInt(dueInDays, 10);
@@ -52,12 +65,14 @@ export default function RemindersScreen() {
       name: name.trim(),
       amount: amount ? parseFloat(amount.replace(',', '.')) : null,
       recurrence,
-      nextDueDate: due.toISOString().slice(0, 10),
+      // toDayKey (fecha LOCAL): toISOString() es UTC y después de las 6 p.m.
+      // en Centroamérica ya es "mañana", así que guardaba un día de más.
+      nextDueDate: toDayKey(due),
       notifyDaysBefore: 3,
       isActive: true,
       groupSlug,
       subSlug,
-      accountId: null,
+      accountId: newAccountId,
       lastPaidAmount: null,
       lastPaidAt: null,
       lastPaidTransactionId: null,
@@ -68,6 +83,7 @@ export default function RemindersScreen() {
     setRecurrence('mensual');
     setGroupSlug(null);
     setSubSlug(null);
+    setNewAccountId(null);
   };
 
   const startPaying = (reminderId: string, prefillAmount: number | null, prefillAccountId: string | null) => {
@@ -107,8 +123,14 @@ export default function RemindersScreen() {
                   <View style={{ flex: 1 }}>
                     <Text style={styles.name}>{r.name}</Text>
                     <Text style={styles.due}>
-                      {d < 0 ? 'Vencido' : d === 0 ? 'Vence hoy' : `Vence en ${d} días`}
-                      {r.amount ? ` · $${r.amount}` : ''} · {r.recurrence}
+                      {!r.isActive
+                        ? 'Pagado · ya no se repite'
+                        : d < 0
+                          ? `Vencido desde el ${formatShortDate(r.nextDueDate)}`
+                          : d === 0
+                            ? `Vence hoy (${formatShortDate(r.nextDueDate)})`
+                            : `Vence el ${formatShortDate(r.nextDueDate)} · en ${d} día${d === 1 ? '' : 's'}`}
+                      {r.amount ? ` · $${r.amount}` : ''} · {RECURRENCE_LABEL[r.recurrence]}
                       {cat ? ` · ${cat.label}` : ''}
                       {r.accountId ? ` · ${accountName(r.accountId)}` : ''}
                     </Text>
@@ -165,7 +187,7 @@ export default function RemindersScreen() {
                             onPress={() => setPayAccountId(a.id)}
                             style={[styles.chip, payAccountId === a.id && styles.chipActive]}
                           >
-                            <Text style={[styles.chipText, payAccountId === a.id && styles.chipTextActive]}>{a.name}</Text>
+                            <Text style={[styles.chipText, payAccountId === a.id && styles.chipTextActive]}>{formatAccount(a)}</Text>
                           </Pressable>
                         ))}
                       </View>
@@ -188,6 +210,7 @@ export default function RemindersScreen() {
         <TextInput style={styles.input} placeholder="Nombre (ej. Internet)" value={name} onChangeText={setName} />
         <TextInput style={styles.input} placeholder="Monto ($, opcional)" keyboardType="decimal-pad" value={amount} onChangeText={setAmount} />
         <TextInput style={styles.input} placeholder="Vence en cuántos días" keyboardType="number-pad" value={dueInDays} onChangeText={setDueInDays} />
+        {previewDue && <Text style={styles.previewText}>Fecha de pago: {formatShortDate(previewDue)}</Text>}
         <Pressable onPress={() => setPickerOpen(true)} style={styles.categoryPicker}>
           <Text style={styles.categoryPickerText}>{findCategory(groupSlug, subSlug)?.label ?? 'Categoría (opcional)'}</Text>
           <Ionicons name="chevron-forward" size={16} color={colors.muted} />
@@ -204,6 +227,21 @@ export default function RemindersScreen() {
             </Pressable>
           ))}
         </View>
+        {state.accounts.length > 0 && (
+          <>
+            <Text style={styles.recurrenceLabel}>¿Con qué lo pagas normalmente?</Text>
+            <View style={[styles.chipsRow, { marginBottom: spacing.xs }]}>
+              <Pressable onPress={() => setNewAccountId(null)} style={[styles.chip, !newAccountId && styles.chipActive]}>
+                <Text style={[styles.chipText, !newAccountId && styles.chipTextActive]}>Sin especificar</Text>
+              </Pressable>
+              {state.accounts.map((a) => (
+                <Pressable key={a.id} onPress={() => setNewAccountId(a.id)} style={[styles.chip, newAccountId === a.id && styles.chipActive]}>
+                  <Text style={[styles.chipText, newAccountId === a.id && styles.chipTextActive]}>{formatAccount(a)}</Text>
+                </Pressable>
+              ))}
+            </View>
+          </>
+        )}
         <PrimaryButton label="Crear recordatorio" onPress={submit} />
       </Card>
 
@@ -278,5 +316,6 @@ const styles = StyleSheet.create({
     marginBottom: spacing.xs,
   },
   categoryPickerText: { fontFamily: fonts.bodyMedium, color: colors.textSecondary, fontSize: 13 },
+  previewText: { fontFamily: fonts.bodyMedium, fontSize: 12, color: colors.primary, marginTop: -2, marginBottom: spacing.xs },
   recurrenceLabel: { fontFamily: fonts.bodyBold, fontSize: 11, color: colors.muted, textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 6 },
 });

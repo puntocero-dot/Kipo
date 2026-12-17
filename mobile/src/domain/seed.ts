@@ -5,6 +5,7 @@
 // bien, no son datos inventados a mano desconectados de la lógica real.
 import { makeId } from './id';
 import { parseExpenseWithFamilyRules } from './parsing';
+import { toDayKey } from './selectors';
 import type { Account, Budget, FamilyMember, KipoState, Reminder, SavingsGoal, Transaction } from './types';
 
 // La semilla se ve bien sin importar qué día del mes se ejecute la demo: los
@@ -33,7 +34,7 @@ function daysAgoLastMonth(daysBeforeMonthStart: number, hour = 13): Date {
 function daysFromNow(n: number): string {
   const d = new Date();
   d.setDate(d.getDate() + n);
-  return d.toISOString().slice(0, 10);
+  return toDayKey(d);
 }
 
 const ANA = 'user_ana';
@@ -85,7 +86,12 @@ const LAST_MONTH_MESSAGES: [number, string, string][] = [
   [3, 'Supermercado del mes pasado $110', ANA],
 ];
 
-function buildSeedTransactions(): Transaction[] {
+function buildSeedTransactions(accounts: Account[]): Transaction[] {
+  // Repartir los gastos de ejemplo entre tarjeta de crédito, débito y
+  // efectivo para que la demo muestre el método de pago, las recompensas y
+  // el "dejaste de ganar" de pagar con débito/efectivo.
+  const methods = (['credito', 'debito', 'efectivo'] as const).map((type) => accounts.find((a) => a.type === type)?.id ?? null);
+  const methodFor = (index: number) => methods[index % methods.length];
   const expenses: Transaction[] = SEED_MESSAGES.map(([text, userId], index) => {
     const when = spreadWithinCurrentMonth(index, SEED_MESSAGES.length, 12 + (index % 6));
     const draft = parseExpenseWithFamilyRules(text, [], when);
@@ -104,10 +110,11 @@ function buildSeedTransactions(): Transaction[] {
       status: draft.needsReview ? 'pendiente' : 'confirmado',
       occurredAt: draft.occurredAt,
       confidence: draft.confidence,
+      accountId: methodFor(index),
     };
   });
 
-  const lastMonthExpenses: Transaction[] = LAST_MONTH_MESSAGES.map(([daysBeforeMonthStart, text, userId]) => {
+  const lastMonthExpenses: Transaction[] = LAST_MONTH_MESSAGES.map(([daysBeforeMonthStart, text, userId], index) => {
     const when = daysAgoLastMonth(daysBeforeMonthStart);
     const draft = parseExpenseWithFamilyRules(text, [], when);
     return {
@@ -125,6 +132,7 @@ function buildSeedTransactions(): Transaction[] {
       status: draft.needsReview ? 'pendiente' : 'confirmado',
       occurredAt: draft.occurredAt,
       confidence: draft.confidence,
+      accountId: methodFor(index),
     };
   });
 
@@ -209,7 +217,7 @@ function buildSeedAccounts(): Account[] {
   return [
     { id: makeId('acc'), name: 'Efectivo', type: 'efectivo', bankName: null, lastFour: null, currency: 'USD' },
     { id: makeId('acc'), name: 'Cuenta de débito', type: 'debito', bankName: 'Banco Agrícola', lastFour: '4521', currency: 'USD' },
-    { id: makeId('acc'), name: 'Tarjeta de crédito', type: 'credito', bankName: 'Banco Agrícola', lastFour: '7788', currency: 'USD' },
+    { id: makeId('acc'), name: 'Tarjeta de crédito', type: 'credito', bankName: 'Banco Agrícola', lastFour: '7788', currency: 'USD', rewardType: 'cashback', rewardRate: 1.5, pointValue: null },
     { id: makeId('acc'), name: 'Ahorros', type: 'ahorros', bankName: 'Banco Agrícola', lastFour: null, currency: 'USD' },
   ];
 }
@@ -235,7 +243,7 @@ export function buildSeedState(): KipoState {
     inviteCode: 'PEREZ2026',
     baseCurrency: 'USD',
     members,
-    transactions: buildSeedTransactions(),
+    transactions: buildSeedTransactions(accounts),
     budgets: buildSeedBudgets(),
     reminders: buildSeedReminders(accounts),
     categorizationRules: [],
