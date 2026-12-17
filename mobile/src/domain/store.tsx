@@ -6,7 +6,7 @@ import { colors, groupColors } from '../theme';
 import { makeId } from './id';
 import { KipoContext, type KipoContextValue } from './kipoContext';
 import { parseExpenseWithFamilyRules } from './parsing';
-import { shiftByRecurrence } from './selectors';
+import { nextDueFromPayment, shiftByRecurrence, toDayKey } from './selectors';
 import { buildSeedState } from './seed';
 import type { Account, Budget, CategorizationRule, FamilyMember, KipoState, Reminder, SavingsGoal, Transaction, TransactionDraft } from './types';
 
@@ -171,6 +171,44 @@ export function KipoProvider({ children }: { children: React.ReactNode }) {
     setState((prev) => ({ ...prev, reminders: [...prev.reminders, { ...reminder, id: makeId('rem') }] }));
   }, []);
 
+  const updateReminder = useCallback(
+    (id: string, patch: Partial<Pick<Reminder, 'name' | 'amount' | 'recurrence' | 'nextDueDate' | 'accountId'>>) => {
+      setState((prev) => ({ ...prev, reminders: prev.reminders.map((r) => (r.id === id ? { ...r, ...patch } : r)) }));
+    },
+    [],
+  );
+
+  const createReminderFromTransaction = useCallback(
+    (transactionId: string, recurrence: Exclude<Reminder['recurrence'], 'unico'>) => {
+      setState((prev) => {
+        const tx = prev.transactions.find((t) => t.id === transactionId);
+        if (!tx) return prev;
+        const reminderId = makeId('rem');
+        const reminder: Reminder = {
+          id: reminderId,
+          name: tx.description || tx.merchant || 'Pago fijo',
+          amount: tx.amount,
+          recurrence,
+          nextDueDate: nextDueFromPayment(toDayKey(new Date(tx.occurredAt)), recurrence),
+          notifyDaysBefore: 3,
+          isActive: true,
+          groupSlug: tx.groupSlug,
+          subSlug: tx.subSlug,
+          accountId: tx.accountId ?? null,
+          lastPaidAmount: null,
+          lastPaidAt: null,
+          lastPaidTransactionId: null,
+        };
+        return {
+          ...prev,
+          reminders: [...prev.reminders, reminder],
+          transactions: prev.transactions.map((t) => (t.id === transactionId ? { ...t, reminderId, dueDate: null } : t)),
+        };
+      });
+    },
+    [],
+  );
+
   const removeReminder = useCallback((id: string) => {
     setState((prev) => ({ ...prev, reminders: prev.reminders.filter((r) => r.id !== id) }));
   }, []);
@@ -326,6 +364,8 @@ export function KipoProvider({ children }: { children: React.ReactNode }) {
       updateBudget,
       removeBudget,
       addReminder,
+      updateReminder,
+      createReminderFromTransaction,
       removeReminder,
       markReminderPaid,
       undoReminderPayment,
@@ -357,6 +397,8 @@ export function KipoProvider({ children }: { children: React.ReactNode }) {
       updateBudget,
       removeBudget,
       addReminder,
+      updateReminder,
+      createReminderFromTransaction,
       removeReminder,
       markReminderPaid,
       undoReminderPayment,

@@ -31,6 +31,13 @@ export interface KipoContextValue {
   removeBudget: (id: string) => void;
   addReminder: (reminder: Omit<Reminder, 'id'>) => void;
   removeReminder: (id: string) => void;
+  // Cambia datos de un pago fijo ya creado (hoy: la frecuencia, desde el
+  // detalle de un movimiento ligado a él).
+  updateReminder: (id: string, patch: Partial<Pick<Reminder, 'name' | 'amount' | 'recurrence' | 'nextDueDate' | 'accountId'>>) => void;
+  // Desde el detalle de un movimiento: crea un pago fijo con su nombre,
+  // monto, categoría y método de pago, con la frecuencia elegida, y liga el
+  // movimiento a él — sin tener que ir a la pantalla de Pagos fijos.
+  createReminderFromTransaction: (transactionId: string, recurrence: Exclude<Reminder['recurrence'], 'unico'>) => void;
   // Marca el ciclo actual de un recordatorio recurrente como pagado: crea el
   // gasto correspondiente y avanza nextDueDate al siguiente ciclo — así el
   // usuario nunca tiene que volver a "escribirlo" en el chat cada mes.

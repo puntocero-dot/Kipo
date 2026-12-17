@@ -168,6 +168,16 @@ export function shiftByRecurrence(dateIso: string, recurrence: Reminder['recurre
   return toDayKey(d);
 }
 
+// Próximo vencimiento de un pago fijo creado a partir de un pago ya hecho
+// el día `paidDay`: un ciclo después, y si eso ya pasó (movimiento viejo),
+// se sigue avanzando hasta caer hoy o en el futuro.
+export function nextDueFromPayment(paidDay: string, recurrence: Reminder['recurrence'], reference = new Date()): string {
+  if (recurrence === 'unico') return paidDay;
+  let next = shiftByRecurrence(paidDay, recurrence, 1);
+  for (let i = 0; i < 1000 && daysUntil(next, reference) < 0; i++) next = shiftByRecurrence(next, recurrence, 1);
+  return next;
+}
+
 export const RECURRENCE_LABEL: Record<Reminder['recurrence'], string> = {
   semanal: 'Semanal',
   quincenal: 'Quincenal',
