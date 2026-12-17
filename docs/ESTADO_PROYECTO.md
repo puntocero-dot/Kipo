@@ -70,23 +70,27 @@ pendiente y cómo se trabaja en este repositorio. Última actualización:
 | F1 | Clientes (documento con hash y enmascarado), documentos KYC (bucket privado `lending-kyc`), cálculos francés/alemán/flat y TEA en SQL, tasas máximas BCR, planes de pago, simulador | 0031–0035 | Subido |
 | F2 | Libro contable de partida doble, catálogo de cuentas, socios (aportes y retiros), gastos, reversas, caja | 0036–0037 | Subido |
 | F3 | Préstamos (borrador → aprobado → activo), tope legal por préstamo, desembolso con asiento y control de caja, ficha, contrato imprimible | 0038–0039 | Subido |
-| F4 | Pagos: cascada, abonos a capital, liquidación, reversas, mora (apagada), recibo, estado de cuenta, Cobros | 0041+ | **En construcción** |
+| F4 | Pagos: cascada (lo vencido primero), abonos 100% a capital sin penalización, liquidación, reversas, mora (construida pero apagada), recibo, estado de cuenta, Cobros | 0041–0042 | Subido |
 
-Pruebas: 913 pruebas pgTAP en `supabase/tests/lending/` (antes de F4), y el
-workflow `.github/workflows/lending-db.yml` las corre en GitHub con un Supabase
-local real en cada push que toca migraciones o pruebas. Último estado: verde
-en F3 (commit `d7390e1`).
+Pruebas: 1215 pruebas pgTAP en `supabase/tests/lending/`. Localmente con
+`scripts/test-lending-local.sh`; el workflow `.github/workflows/lending-db.yml`
+las corre en GitHub con un Supabase local real en cada push que toca
+migraciones o pruebas.
+
+**Paquete único para Supabase:** `supabase/paquetes/creditos_0028_a_0042.sql`
+(todas las migraciones de Créditos en orden, en una transacción, borra y
+recrea las vistas de `lending_api`). Probado: base nueva, con F0 aplicado y con
+F0–F3 aplicado, ejecutado dos veces en cada caso. Se regenera con
+`scripts/build-lending-bundle.sh` cada vez que se agrega una migración
+`*_lending_*`.
 
 ## 4. Lo pendiente
 
 ### Pasos manuales del dueño
 
-- [ ] Aplicar las migraciones de Créditos que falten. El dueño confirmó
-      `0028–0030`; las de F1–F3 (`0031–0039`) no está confirmado. Al terminar
-      F4 se le entrega **un solo SQL** con todas las migraciones de Créditos en
-      orden, dentro de una transacción, probado para poder correrse aunque parte
-      ya esté aplicada (re-aplicar es seguro solo si va la cadena completa en
-      orden: hay funciones que se redefinen en migraciones posteriores).
+- [ ] Pegar y ejecutar `supabase/paquetes/creditos_0028_a_0042.sql` en el SQL
+      Editor (incluye F0–F4; seguro aunque parte ya esté aplicada). No volver a
+      correr migraciones de Créditos sueltas y viejas después del paquete.
 - [ ] Aplicar `0040_payment_details_and_rewards.sql` (Kipo, otra sesión) si no
       se ha hecho.
 - [ ] Aplicar `0027_whatsapp_links.sql` si no se ha hecho, y configurar Meta +
@@ -112,12 +116,14 @@ en F3 (commit `d7390e1`).
 
 ### Desarrollo
 
-- **F4 — Pagos** (en construcción). Reglas del abono decididas: con atraso,
-  primero lo vencido y el resto a capital; el abono va 100% a capital y el
-  interés del período se parte por días y se cobra en la próxima cuota; nunca
-  hay penalización por pagar antes. Mora construida pero apagada.
-  F4 debe redefinir `v_loans` para restar lo pagado (registro de
-  discrepancias, ítem 49).
+- **F4 — Pagos**: terminado. Reglas del abono: con atraso, primero lo vencido
+  y el resto a capital; el abono va 100% a capital y el interés del período se
+  parte por días y se cobra en la próxima cuota; nunca hay penalización por
+  pagar antes. Mora construida pero apagada (se activa en Más → Interés
+  moratorio, solo el propietario). Detalles y límites en el registro de
+  discrepancias, ítems 53–65 (p. ej. orden de las reversas, abono rechazado si
+  la cuota siguiente ya tiene pagos parciales).
+- **Siguiente: F5**.
 - **F5 — Rendimientos, reparto y reportes**: rendimiento de cartera, reparto
   entre socios por capital-días, cierre de período y anual, reportes y CSV.
 - **F6 — Cobranza y portales**: recordatorios por WhatsApp con plantillas de
@@ -175,7 +181,9 @@ por organización al tocar caja, vista previa = escritura al centavo.
    (`gh api repos/puntocero-dot/Kipo/commits/<sha>/check-runs` y `/status`).
    Si falla, leer el log (`gh api .../actions/jobs/<id>/logs`), corregir y
    volver a subir.
-6. Decirle al dueño qué migraciones aplicar, en qué orden, y qué puede hacer.
+6. Regenerar el paquete (`scripts/build-lending-bundle.sh`), probarlo dos veces
+   sobre una base con datos, subirlo, y decirle al dueño que lo pegue (o qué
+   migraciones aplicar) y qué puede hacer ahora.
 
 ### Verificar localmente
 
@@ -185,8 +193,11 @@ cd mobile && npm ci            # en un contenedor nuevo
 npm run check                  # tsc + chequeo de fronteras
 npx expo export -p web --clear # build web (no subir dist/)
 
-# Base de datos (PostgreSQL 16 + pgTAP; a partir de F4)
+# Base de datos (PostgreSQL 16 + pgTAP: apt-get install -y postgresql-16-pgtap)
 scripts/test-lending-local.sh  # stub en supabase/tests/local/stub.sql
+
+# Paquete único para pegar en Supabase
+scripts/build-lending-bundle.sh
 ```
 
 Notas del entorno de sesiones en la nube:
