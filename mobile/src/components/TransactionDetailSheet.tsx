@@ -5,9 +5,9 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Dimensions, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { CATEGORY_OPTIONS, findCategory, type CategoryOption } from '../domain/categories';
 import { bestRewardCard, estimateReward, formatAccount, formatReward, hasRewards } from '../domain/rewards';
-import { RECURRENCE_LABEL, formatShortDate, formatTime, groupLabel, parseDay, paymentTiming, toDayKey } from '../domain/selectors';
+import { RECURRENCE_LABEL, formatShortDate, formatTime, groupLabel, nextDueFromPayment, parseDay, paymentTiming, toDayKey } from '../domain/selectors';
 import { useKipo } from '../domain/store';
-import type { Transaction } from '../domain/types';
+import type { Reminder, Transaction } from '../domain/types';
 import { blurActiveElement, confirmAction } from '../lib/confirm';
 import { colors, fonts, glass, radius, shadow, spacing } from '../theme';
 import { ACCOUNT_TYPE_ICON } from './TransactionRow';
@@ -19,6 +19,9 @@ const SOURCE_LABEL: Record<Transaction['source'], string> = {
   manual: 'Registro manual',
   recurrente: 'Pago fijo marcado como pagado',
 };
+
+type RepeatingRecurrence = Exclude<Reminder['recurrence'], 'unico'>;
+const FREQUENCY_OPTIONS: RepeatingRecurrence[] = ['semanal', 'quincenal', 'mensual', 'anual'];
 
 const WEEKDAYS = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
 const MONTHS = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
@@ -54,7 +57,7 @@ interface Props {
 // instante (mismo patrón optimista que el resto de la app).
 export function TransactionDetailSheet({ transactionId, onClose }: Props) {
   const router = useRouter();
-  const { state, updateTransaction, correctCategory, deleteTransaction } = useKipo();
+  const { state, updateTransaction, correctCategory, deleteTransaction, updateReminder, createReminderFromTransaction } = useKipo();
   const tx = transactionId ? state.transactions.find((t) => t.id === transactionId) ?? null : null;
   const [editingCategory, setEditingCategory] = useState(false);
   const [dateText, setDateText] = useState('');
@@ -107,6 +110,44 @@ export function TransactionDetailSheet({ transactionId, onClose }: Props) {
     updateTransaction(tx.id, { reminderId, dueDate: null });
   };
 
+  // Elegir una frecuencia: si el movimiento todavía no es un pago fijo, lo
+  // crea a partir de él (mismo nombre, monto, categoría y método) y lo liga;
+  // si ya lo es, cambia la frecuencia de ese pago fijo.
+  const chooseFrequency = (recurrence: RepeatingRecurrence | 'unico') => {
+    if (recurrence === 'unico') {
+      linkReminder(null);
+      return;
+    }
+    const label = RECURRENCE_LABEL[recurrence].toLowerCase();
+    if (!reminder) {
+      const name = tx.description || tx.merchant || 'Pago fijo';
+      const next = nextDueFromPayment(toDayKey(new Date(tx.occurredAt)), recurrence);
+      confirmAction(
+        'Crear pago fijo',
+        `"${name}" quedará como pago ${label} de $${tx.amount.toFixed(2)}. Te recordaremos el próximo pago el ${formatShortDate(next)}.`,
+        'Crear',
+        () => createReminderFromTransaction(tx.id, recurrence),
+        false,
+      );
+      return;
+    }
+    if (reminder.recurrence === recurrence) return;
+    // El próximo vencimiento se recalcula desde el último pago ligado a este
+    // pago fijo — si no, al pasar de mensual a quincenal seguiría marcando
+    // el vencimiento a un mes.
+    const lastPaid = state.transactions
+      .filter((t) => t.reminderId === reminder.id)
+      .reduce((latest, t) => (t.occurredAt > latest ? t.occurredAt : latest), tx.occurredAt);
+    const nextDueDate = nextDueFromPayment(toDayKey(new Date(lastPaid)), recurrence);
+    confirmAction(
+      'Cambiar frecuencia',
+      `"${reminder.name}" pasará a ser un pago ${label}, con próximo vencimiento el ${formatShortDate(nextDueDate)}. Aplica al pago fijo completo, no solo a este movimiento.`,
+      'Cambiar',
+      () => updateReminder(reminder.id, { recurrence, nextDueDate }),
+      false,
+    );
+  };
+
   const goTo = (path: '/accounts' | '/reminders') => {
     onClose();
     router.push(path);
@@ -114,7 +155,9 @@ export function TransactionDetailSheet({ transactionId, onClose }: Props) {
 
   const sheetMaxHeight = Dimensions.get('window').height * 0.88;
   const currentDayKey = toDayKey(new Date(tx.occurredAt));
-  const sortedReminders = [...state.reminders].sort((a, b) => Number(b.isActive) - Number(a.isActive) || a.name.localeCompare(b.name));
+  const otherReminders = state.reminders
+    .filter((r) => r.id !== tx.reminderId)
+    .sort((a, b) => Number(b.isActive) - Number(a.isActive) || a.name.localeCompare(b.name));
 
   return (
     <Modal visible animationType="slide" transparent onRequestClose={onClose}>
@@ -189,31 +232,38 @@ export function TransactionDetailSheet({ transactionId, onClose }: Props) {
                   </>
                 ) : (
                   <Text style={styles.value}>
-                    {tx.source === 'recurrente' ? 'Pago fijo (el recordatorio ya no existe)' : 'Pago único — no está ligado a un pago fijo'}
+                    {tx.source === 'recurrente' ? 'Pago fijo (el recordatorio ya no existe)' : 'Pago único'}
                   </Text>
                 )}
-                {state.reminders.length > 0 ? (
+                <Text style={styles.hint}>¿Cada cuánto se repite este pago?</Text>
+                <View style={styles.chipsRow}>
+                  <Chip label="Pago único" active={!reminder || reminder.recurrence === 'unico'} onPress={() => chooseFrequency('unico')} />
+                  {FREQUENCY_OPTIONS.map((r) => (
+                    <Chip key={r} label={RECURRENCE_LABEL[r]} active={reminder?.recurrence === r} onPress={() => chooseFrequency(r)} />
+                  ))}
+                </View>
+                {otherReminders.length > 0 && (
                   <>
-                    <Text style={styles.hint}>¿Es parte de un pago que se repite? Lígalo:</Text>
+                    <Text style={styles.hint}>¿Ya tienes este pago fijo creado? Lígalo:</Text>
                     <View style={styles.chipsRow}>
-                      <Chip label="Pago único" active={!tx.reminderId} onPress={() => linkReminder(null)} />
-                      {sortedReminders.map((r) => (
+                      {otherReminders.map((r) => (
                         <Chip
                           key={r.id}
+                          icon="repeat-outline"
                           label={`${r.name} · ${RECURRENCE_LABEL[r.recurrence].toLowerCase()}`}
-                          active={tx.reminderId === r.id}
+                          active={false}
                           onPress={() => linkReminder(r.id)}
                         />
                       ))}
                     </View>
                   </>
-                ) : null}
-                <Pressable onPress={() => goTo('/reminders')} style={styles.inlineLink}>
-                  <Text style={styles.inlineLinkText}>
-                    {state.reminders.length > 0 ? 'Administrar pagos fijos' : '¿Se repite cada mes/quincena/año? Créalo como pago fijo'}
-                  </Text>
-                  <Ionicons name="chevron-forward" size={13} color={colors.primary} />
-                </Pressable>
+                )}
+                {state.reminders.length > 0 && (
+                  <Pressable onPress={() => goTo('/reminders')} style={styles.inlineLink}>
+                    <Text style={styles.inlineLinkText}>Ver pagos fijos</Text>
+                    <Ionicons name="chevron-forward" size={13} color={colors.primary} />
+                  </Pressable>
+                )}
               </Section>
             )}
 

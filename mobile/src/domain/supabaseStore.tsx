@@ -19,7 +19,7 @@ import { supabase } from '../lib/supabase';
 import { notify } from '../lib/confirm';
 import { colors, groupColors } from '../theme';
 import { parseExpenseWithFamilyRules } from './parsing';
-import { shiftByRecurrence } from './selectors';
+import { nextDueFromPayment, shiftByRecurrence, toDayKey } from './selectors';
 import type { Account, Budget, CategorizationRule, FamilyMember, KipoState, Reminder, SavingsGoal, Transaction, TransactionDraft } from './types';
 
 function dbTransactionToApp(row: any, cats: CategoryMaps): Transaction {
@@ -522,6 +522,91 @@ export function SupabaseKipoProvider({ familyId, membershipId, children }: Props
     [familyId],
   );
 
+  const updateReminder = useCallback(
+    (id: string, patch: Partial<Pick<Reminder, 'name' | 'amount' | 'recurrence' | 'nextDueDate' | 'accountId'>>) => {
+      const previous = state.reminders.find((r) => r.id === id);
+      setState((prev) => ({ ...prev, reminders: prev.reminders.map((r) => (r.id === id ? { ...r, ...patch } : r)) }));
+      const dbPatch: Record<string, unknown> = {};
+      if (patch.name !== undefined) dbPatch.name = patch.name;
+      if (patch.amount !== undefined) dbPatch.amount = patch.amount;
+      if (patch.recurrence !== undefined) dbPatch.recurrence = patch.recurrence;
+      if (patch.nextDueDate !== undefined) dbPatch.next_due_date = patch.nextDueDate;
+      if (patch.accountId !== undefined) dbPatch.account_id = patch.accountId;
+      if (Object.keys(dbPatch).length === 0) return;
+      supabase!
+        .from('reminders')
+        .update(dbPatch)
+        .eq('id', id)
+        .then(({ error }) => {
+          if (error) {
+            if (previous) setState((prev) => ({ ...prev, reminders: prev.reminders.map((r) => (r.id === id ? previous : r)) }));
+            notify('No se pudo actualizar el pago fijo', error.message);
+          }
+        });
+    },
+    [state.reminders],
+  );
+
+  const createReminderFromTransaction = useCallback(
+    (transactionId: string, recurrence: Exclude<Reminder['recurrence'], 'unico'>) => {
+      const tx = state.transactions.find((t) => t.id === transactionId);
+      if (!tx) return;
+      // id generado aquí (no por la base) para poder ligar el movimiento en
+      // el estado optimista sin esperar el insert.
+      const reminderId = Crypto.randomUUID();
+      const nextDueDate = nextDueFromPayment(toDayKey(new Date(tx.occurredAt)), recurrence);
+      const reminder: Reminder = {
+        id: reminderId,
+        name: tx.description || tx.merchant || 'Pago fijo',
+        amount: tx.amount,
+        recurrence,
+        nextDueDate,
+        notifyDaysBefore: 3,
+        isActive: true,
+        groupSlug: tx.groupSlug,
+        subSlug: tx.subSlug,
+        accountId: tx.accountId ?? null,
+        // Sin lastPaid*: "Deshacer" en Pagos fijos borraría este movimiento,
+        // que el usuario capturó por su cuenta — no debe ofrecerse.
+        lastPaidAmount: null,
+        lastPaidAt: null,
+        lastPaidTransactionId: null,
+      };
+      setState((prev) => ({
+        ...prev,
+        reminders: [...prev.reminders, reminder],
+        // dueDate queda vacío: no se sabe cuál era la fecha de pago
+        // establecida de ESTE ciclo, solo la del próximo.
+        transactions: prev.transactions.map((t) => (t.id === transactionId ? { ...t, reminderId, dueDate: null } : t)),
+      }));
+
+      (async () => {
+        // En orden: transactions.reminder_id tiene FK a reminders.
+        const ins = await supabase!.from('reminders').insert({
+          id: reminderId,
+          family_id: familyId,
+          name: reminder.name,
+          amount: reminder.amount,
+          recurrence,
+          next_due_date: nextDueDate,
+          notify_days_before: reminder.notifyDaysBefore,
+          is_active: true,
+          category_id: categoryIdFor(catMapsRef.current, reminder.groupSlug, reminder.subSlug),
+          account_id: reminder.accountId,
+        });
+        const up = ins.error
+          ? null
+          : await supabase!.from('transactions').update({ reminder_id: reminderId, due_date: null }).eq('id', transactionId);
+        const error = ins.error ?? up?.error;
+        if (error) {
+          notify('No se pudo crear el pago fijo', error.message);
+          loadAll();
+        }
+      })();
+    },
+    [state.transactions, familyId, loadAll],
+  );
+
   const removeReminder = useCallback(
     (id: string) => {
       const previous = state.reminders.find((r) => r.id === id);
@@ -949,6 +1034,8 @@ export function SupabaseKipoProvider({ familyId, membershipId, children }: Props
       updateBudget,
       removeBudget,
       addReminder,
+      updateReminder,
+      createReminderFromTransaction,
       removeReminder,
       markReminderPaid,
       undoReminderPayment,
@@ -981,6 +1068,8 @@ export function SupabaseKipoProvider({ familyId, membershipId, children }: Props
       updateBudget,
       removeBudget,
       addReminder,
+      updateReminder,
+      createReminderFromTransaction,
       removeReminder,
       markReminderPaid,
       undoReminderPayment,
