@@ -29,15 +29,19 @@ pendiente y cómo se trabaja en este repositorio. Última actualización:
    otra rama (p. ej. `claude/...`), mover los commits a `main`
    (`git push origin HEAD:main`, luego `git checkout -B main origin/main`).
 2. **Commit y push directo a `main`** cuando el trabajo esté verificado.
-3. **Las migraciones nunca se editan** una vez creadas (un hook bloquea `Edit` en
+3. **Numeración de migraciones compartida.** Puede haber varias sesiones
+   trabajando a la vez en `main`: antes de crear una migración, hacer
+   `git fetch origin main` y tomar el siguiente número libre. Antes de cada
+   push, integrar `origin/main` (merge) si avanzó.
+4. **Las migraciones nunca se editan** una vez creadas (un hook bloquea `Edit` en
    `supabase/migrations/`). Un cambio = migración nueva con el siguiente número.
-4. Las migraciones **se aplican a mano** en el SQL Editor de Supabase; siempre
+5. Las migraciones **se aplican a mano** en el SQL Editor de Supabase; siempre
    decirle al dueño cuáles aplicar y en qué orden.
-5. Nada de secretos en el código ni en variables públicas. La llave
+6. Nada de secretos en el código ni en variables públicas. La llave
    `service_role` solo en variables de servidor de Vercel.
-6. Plan con Opus, construcción con Sonnet (agente), revisión y verificación
+7. Plan con Opus, construcción con Sonnet (agente), revisión y verificación
    antes de cada push (ver sección 6).
-7. Idioma: todo en español (UI, mensajes, documentación).
+8. Idioma: todo en español (UI, mensajes, documentación).
 
 ## 3. Lo terminado
 
@@ -53,6 +57,9 @@ pendiente y cómo se trabaja en este repositorio. Última actualización:
   (vinculación con código). Configuración en `docs/WHATSAPP.md`.
 - SEO de lanzamiento: robots, sitemap, OG/Twitter, 404, caché, `noindex` en
   `/app`.
+- Detalle de pago en cada movimiento (fecha, método, frecuencia, cashback y
+  puntos de tarjetas, filtro por método de pago), hecho en otra sesión:
+  commit `17096ae`, migración `0040_payment_details_and_rewards.sql`.
 
 ### Kipo Créditos
 
@@ -63,7 +70,7 @@ pendiente y cómo se trabaja en este repositorio. Última actualización:
 | F1 | Clientes (documento con hash y enmascarado), documentos KYC (bucket privado `lending-kyc`), cálculos francés/alemán/flat y TEA en SQL, tasas máximas BCR, planes de pago, simulador | 0031–0035 | Subido |
 | F2 | Libro contable de partida doble, catálogo de cuentas, socios (aportes y retiros), gastos, reversas, caja | 0036–0037 | Subido |
 | F3 | Préstamos (borrador → aprobado → activo), tope legal por préstamo, desembolso con asiento y control de caja, ficha, contrato imprimible | 0038–0039 | Subido |
-| F4 | Pagos: cascada, abonos a capital, liquidación, reversas, mora (apagada), recibo, estado de cuenta, Cobros | 0040+ | **En construcción** |
+| F4 | Pagos: cascada, abonos a capital, liquidación, reversas, mora (apagada), recibo, estado de cuenta, Cobros | 0041+ | **En construcción** |
 
 Pruebas: 913 pruebas pgTAP en `supabase/tests/lending/` (antes de F4), y el
 workflow `.github/workflows/lending-db.yml` las corre en GitHub con un Supabase
@@ -80,6 +87,8 @@ en F3 (commit `d7390e1`).
       orden, dentro de una transacción, probado para poder correrse aunque parte
       ya esté aplicada (re-aplicar es seguro solo si va la cadena completa en
       orden: hay funciones que se redefinen en migraciones posteriores).
+- [ ] Aplicar `0040_payment_details_and_rewards.sql` (Kipo, otra sesión) si no
+      se ha hecho.
 - [ ] Aplicar `0027_whatsapp_links.sql` si no se ha hecho, y configurar Meta +
       variables de Vercel (ver `docs/WHATSAPP.md`).
 - [x] `lending_api` en **Project Settings → Data API → Exposed schemas**
