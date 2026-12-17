@@ -46,7 +46,16 @@ export async function getLoanDetail(orgId: string, loanId: string): Promise<Loan
   const rows = await selectView<LoanDetail>('v_loan_detail', (q) => q.eq('org_id', orgId).eq('id', loanId).limit(1));
   const r = rows[0];
   if (!r) return null;
-  return { ...normalizeSummary(r), origination_fee_pct: numText(r.origination_fee_pct), legal_cap_on: r.legal_cap_on };
+  return {
+    ...normalizeSummary(r),
+    origination_fee_pct: numText(r.origination_fee_pct),
+    legal_cap_on: r.legal_cap_on,
+    principal_outstanding: numText(r.principal_outstanding),
+    principal_paid_total: numText(r.principal_paid_total),
+    interest_paid_total: numText(r.interest_paid_total),
+    penalty_paid_total: numText(r.penalty_paid_total),
+    fee_paid_total: numText(r.fee_paid_total),
+  };
 }
 
 export async function listInstallments(orgId: string, loanId: string): Promise<LoanInstallment[]> {

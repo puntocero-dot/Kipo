@@ -1135,19 +1135,16 @@ se cumple tras el escenario completo de la prueba 14.
 | 3 | Frecuencias | Semanal, quincenal (14 días), bimensual (15 y último), mensual, todas habilitadas; cada plan elige la suya |
 | 4 | Mora | Construida pero apagada; se activa cuando el dueño decida. Definida por plan, solo sobre capital vencido, dentro del tope legal, sin cargos fijos, 3 días de gracia por defecto (6.11) |
 | 5 | Abono a capital | Permitido en cualquier momento, sin penalización, 100% al capital; reducir plazo (default) o cuota |
+| 5a | Abono con cuotas atrasadas | Decidido (implementado en F4): primero cubre lo vencido (cuotas con vencimiento ≤ fecha valor, de la más antigua a la más nueva) y el resto va a capital |
+| 5b | Interés del período en que se abona | Decidido (implementado en F4): el abono va 100% a capital en la fecha valor, sin cobrar interés en ese momento; el interés del período se parte por días (saldo anterior hasta el abono, saldo nuevo después) y se cobra en la próxima cuota; calendario nuevo desde la siguiente cuota, las futuras anteriores quedan `superseded`; sin penalización |
 | 6 | Adelanto/liquidación en flat | Interés solo por los días corridos; nunca interés futuro |
 | 10 | Doble control | Apagado: opera una sola persona; motivo obligatorio y bitácora |
 | 11 | Quién opera | Solo el dueño por ahora; roles e invitaciones quedan en la base para crecer |
 
 ### 15.2 Por confirmar (se usa el default mientras tanto)
 
-5a y 5b quedan **pendientes de definir por el dueño**: no se implementan hasta
-que se decidan (se necesitan en F4, no antes).
-
 | # | Pregunta | Default propuesto |
 |---|---|---|
-| 5a | Abono con cuotas atrasadas | Primero cubre lo vencido y el resto va a capital |
-| 5b | Interés del período en que se abona | Partido por días: saldo anterior hasta el abono, saldo nuevo después; se cobra en la próxima cuota |
 | 7 | Comisión de apertura | Descontada del desembolso |
 | 8 | Reserva legal al repartir | 0% ahora; 10% (u otro según la ley) al ser cooperativa |
 | 9 | Período de reparto | Anual (año calendario) |
@@ -1397,3 +1394,59 @@ Migraciones `0031`–`0035`; pgTAP 40/50/60/70 (+ `00_foundation` ajustado).
     mano con dos sesiones (la segunda espera el candado y falla con LND001).
     `CashScreen` etiquetaba desembolsos como `loan_disbursement`; el origen real es
     `disbursement` (corregido). El workflow `lending-db.yml` no cambió.
+
+**F4 (implementada).** Migraciones `0041_lending_payments.sql` (tablas, saldos,
+motor de asignación) y `0042_lending_api_payments.sql` (vistas y RPC). Se
+numeraron 0041/0042 porque la 0040 ya es una migración pública de Kipo
+(`0040_payment_details_and_rewards.sql`); es independiente del módulo.
+
+53. **Sin FK desde `payment_allocations.installment_id` ni
+    `penalty_waivers.installment_id` hacia `loan_installments`.** Una FK haría
+    que `TRUNCATE` fallara con 0A000 en lugar de LND012 (prueba 145 de
+    `100_loans`). La integridad la garantiza el trigger de restricción diferido
+    `check_payment_allocations`. La FK de las asignaciones hacia `payments` es
+    `deferrable initially deferred`.
+54. **`payments.snapshot` (jsonb)** guarda el plan calculado (asignaciones,
+    totales, calendario nuevo) para el recibo y para revertir con exactitud.
+55. **Orden seguro de reversas.** Un pago de liquidación o abono solo se revierte
+    si no hay un pago posterior no revertido; una cuota solo si no hay después un
+    abono o liquidación no revertidos. Revertir un abono crea una nueva versión
+    de calendario (`prepayment_reversal`) copiando las cuotas con
+    `superseded_by = payments.schedule_id`; revertir una liquidación reabre el
+    préstamo (`guard_loan` permite `paid_off → active`).
+56. **Pivote del abono.** Es la primera cuota con vencimiento posterior a la fecha
+    valor y saldo > 0; se rechaza el abono si alguna cuota desde el pivote ya
+    tiene pagos (adelanto parcial): primero hay que cubrirla o liquidar.
+57. **Abono ≥ todo el capital = liquidación** (se registra como `payoff`,
+    `converted_to_payoff`) y debe ser exactamente `payoff_amount`; un abono con
+    resto < $1.00 se rechaza (mínimo $1.00, constante).
+58. **Flat con varios abonos** es una aproximación: el interés flat se recalcula
+    sobre el nuevo saldo de capital, no se reconstruye el cálculo original.
+59. **Liquidación** cobra lo exigible, el capital futuro y el interés devengado
+    del período en curso; nunca interés futuro. Un préstamo `paid_off` muestra
+    ceros en `loan_position`.
+60. **Mora** (apagada por defecto): interruptor de organización
+    `late_interest_enabled` con `late_interest_enabled_on` (nunca se cobran días
+    anteriores a la activación). Base: capital vencido por cuota × tasa/365 ×
+    días desde max(vencimiento, activación), solo si los días de atraso superan
+    la gracia; sigue los pagos de capital día a día; sin interés sobre interés ni
+    cargos fijos. RPC `set_late_interest` y `waive_penalty` solo para el dueño.
+61. **Condonar** solo mora pendiente, de la más antigua a la más nueva, en
+    `penalty_waivers`; no genera asiento. La mora ya cobrada solo vuelve
+    revirtiendo el pago.
+62. **`v_loans`/`v_installments` no incluyen mora**; `loan_position` sí.
+    `v_installments` conserva las cuotas `superseded` (historial). `loans.term_count`
+    no cambia (plazo original).
+63. **Fecha valor de la reversa** = fecha del asiento espejo; el código es el del
+    pago original + `-R`. Dueño/admin con doble control apagado revierte directo
+    (motivo obligatorio, autoaprobado); en otro caso se crea una `approval`
+    `reverse_payment` resuelta con `decide_approval` (LND016 si es la misma
+    persona con doble control).
+64. **Pruebas y herramientas.** Nuevas: `120_payments`, `130_prepayments`,
+    `140_reversals`, `150_late_interest`, `160_scenario`. Nuevo
+    `scripts/test-lending-local.sh` + `supabase/tests/local/stub.sql` para correr
+    todo contra un PostgreSQL local (solo migraciones `*_lending_*`). Como un hook
+    impide editar migraciones existentes, las nuevas se escribieron completas.
+65. **Hora local.** La fecha del dispositivo (UTC) puede ser posterior a la de la
+    organización (El Salvador); la app usa `todayInTimezone(org.timezone)` como
+    fecha valor por defecto.

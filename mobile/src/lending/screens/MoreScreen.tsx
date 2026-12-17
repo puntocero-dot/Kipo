@@ -16,7 +16,7 @@ interface Item {
 
 export function MoreScreen() {
   const router = useRouter();
-  const { canSimulate, canReadCapital } = useActiveOrg();
+  const { org, canSimulate, canReadCapital } = useActiveOrg();
   const items: Item[] = [
     ...(canReadCapital
       ? [{ icon: 'people-outline', label: 'Socios', description: 'Capital, aportes y retiros por socio', href: '/creditos/socios' } as Item]
@@ -24,6 +24,9 @@ export function MoreScreen() {
     { icon: 'wallet-outline', label: 'Caja y gastos', description: 'Saldo de caja, entradas, salidas y gastos', href: '/creditos/caja' },
     { icon: 'calendar-outline', label: 'Planes de pago', description: 'Método, frecuencia, tasa, comisión y mora', href: '/creditos/planes' },
     { icon: 'shield-checkmark-outline', label: 'Tasas máximas', description: 'Topes legales del BCR por segmento', href: '/creditos/tasas' },
+    ...(org?.role === 'owner'
+      ? [{ icon: 'alert-circle-outline', label: 'Interés moratorio', description: 'Activar el cobro de mora y condonar (solo propietario)', href: '/creditos/mora' } as Item]
+      : []),
     ...(canSimulate
       ? [{ icon: 'calculator-outline', label: 'Simulador', description: 'Tabla de pagos, cuota, total y TEA', href: '/creditos/simulador' } as Item]
       : []),

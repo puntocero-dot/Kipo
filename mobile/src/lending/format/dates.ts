@@ -7,6 +7,20 @@ export function todayIso(): string {
   return toIso(d.getFullYear(), d.getMonth() + 1, d.getDate());
 }
 
+// Fecha de hoy en la zona horaria de la organización (el servidor rechaza fechas futuras
+// según esa zona, y el celular puede estar en otra).
+export function todayInTimezone(timeZone: string | null | undefined): string {
+  try {
+    if (timeZone) {
+      const parts = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+      if (/^\d{4}-\d{2}-\d{2}$/.test(parts)) return parts;
+    }
+  } catch {
+    // zona desconocida: se usa la fecha del dispositivo
+  }
+  return todayIso();
+}
+
 function toIso(y: number, m: number, d: number): string {
   return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 }

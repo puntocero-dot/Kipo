@@ -23,6 +23,7 @@ import {
   rejectLoan,
   submitLoan,
 } from '../api/loans';
+import { listLoanPayments, listPendingReversals, requestPaymentReversal } from '../api/payments';
 import { Chips } from '../components/Chips';
 import { ErrorText, Field, Muted } from '../components/Field';
 import { KeyValue } from '../components/KeyValue';
@@ -43,12 +44,16 @@ import {
   LOAN_DECIDE_ROLES,
   LOAN_STATUS_LABELS,
   METHOD_LABELS,
+  PAYMENT_KIND_LABELS,
+  PAYMENT_RECORD_ROLES,
+  PAYMENT_REVERSE_DIRECT_ROLES,
+  PaymentRow,
   SEGMENT_LABELS,
 } from '../types';
 import { LOAN_STATUS_COLORS } from './LoansScreen';
 
 type Mode = null | 'approve' | 'reject' | 'cancel' | 'disburse';
-type Tab = 'schedule' | 'log';
+type Tab = 'schedule' | 'payments' | 'log';
 
 const INSTALLMENT_COLORS: Record<string, string> = {
   overdue: colors.critical,
@@ -63,12 +68,24 @@ export function LoanDetailScreen() {
   const canCreate = !!org && LOAN_CREATE_ROLES.includes(org.role);
   const canDecide = !!org && LOAN_DECIDE_ROLES.includes(org.role);
   const canReadLog = !!org && ['owner', 'admin', 'auditor'].includes(org.role);
+  const canRecord = !!org && PAYMENT_RECORD_ROLES.includes(org.role);
+  const canReverseDirect = !!org && PAYMENT_REVERSE_DIRECT_ROLES.includes(org.role);
 
   const loan = useLoad(async () => (org && id ? getLoanDetail(org.id, id) : null), [org?.id, id]);
   const sched = useLoad(async () => (org && id ? listInstallments(org.id, id) : []), [org?.id, id]);
   const live = !!loan.data && ['active', 'paid_off', 'written_off'].includes(loan.data.status);
   const position = useLoad(async () => (org && id && live ? loanPosition(org.id, id) : null), [org?.id, id, live, loan.data?.status]);
   const log = useLoad(async () => (org && id && canReadLog ? listLoanAudit(org.id, id) : []), [org?.id, id, canReadLog, loan.data?.status]);
+
+  const payments = useLoad(
+    async () => (org && id && live ? listLoanPayments(org.id, id) : []),
+    [org?.id, id, live, loan.data?.status],
+  );
+  const pendingRev = useLoad(
+    async () => (org && loan.data && live && canDecide ? listPendingReversals(org.id, loan.data.code) : []),
+    [org?.id, loan.data?.code, live, canDecide],
+  );
+  const [revFor, setRevFor] = useState<string | null>(null);
 
   const [tab, setTab] = useState<Tab>('schedule');
   const [mode, setMode] = useState<Mode>(null);
@@ -101,7 +118,7 @@ export function LoanDetailScreen() {
       actionKey.current = newIdempotencyKey();
       resetForm();
       if (msg) setNotice(msg);
-      await Promise.all([loan.reload(), sched.reload(), position.reload(), log.reload()]);
+      await Promise.all([loan.reload(), sched.reload(), position.reload(), log.reload(), payments.reload(), pendingRev.reload()]);
     } catch (e) {
       setActionError(lendingErrorMessage(e));
     } finally {
@@ -216,8 +233,11 @@ export function LoanDetailScreen() {
                 value={<Text style={[styles.value, pos.days_past_due > 0 && { color: colors.critical }]}>{pos.days_past_due}</Text>}
               />
               <KeyValue label="Saldo para cancelar hoy" value={formatMoney(pos.payoff_amount, currency)} strong />
+              {Number(pos.penalty_due) > 0 ? <KeyValue label="Incluye mora pendiente" value={formatMoney(pos.penalty_due, currency)} /> : null}
               <Muted>
-                Incluye capital, intereses y comisiones exigibles y el interés devengado del período en curso. La mora se calculará con el módulo de cobros.
+                Incluye capital, intereses y comisiones exigibles, el interés devengado del período en curso
+                {pos.late_clause.charged ? ' y la mora pendiente' : ''}.
+                {pos.late_clause.in_contract && !pos.late_clause.charged ? ' La mora está apagada en la organización: no se cobra.' : ''}
               </Muted>
             </>
           ) : null}
@@ -225,6 +245,17 @@ export function LoanDetailScreen() {
       )}
 
       {notice ? <Text style={styles.notice}>{notice}</Text> : null}
+
+      {l.status === 'active' && canRecord && (
+        <Card>
+          <SectionTitle icon="cash-outline">Cobrar</SectionTitle>
+          <View style={{ gap: 8 }}>
+            <PrimaryButton label="Registrar pago" onPress={() => router.push(`/creditos/prestamos/pago?id=${l.id}&kind=installment` as never)} />
+            <SecondaryButton label="Abonar a capital" onPress={() => router.push(`/creditos/prestamos/pago?id=${l.id}&kind=prepayment` as never)} />
+            <SecondaryButton label="Liquidar" onPress={() => router.push(`/creditos/prestamos/pago?id=${l.id}&kind=payoff` as never)} />
+          </View>
+        </Card>
+      )}
 
       {l.status === 'active' || l.status === 'paid_off' || l.status === 'written_off' || l.status === 'cancelled' ? null : (
         <Card>
@@ -361,6 +392,7 @@ export function LoanDetailScreen() {
 
       <Card>
         <SecondaryButton label="Plan de pagos / contrato resumido" onPress={() => router.push(`/creditos/prestamos/contrato?id=${l.id}` as never)} />
+        {live && <SecondaryButton label="Estado de cuenta" onPress={() => router.push(`/creditos/prestamos/estado?id=${l.id}` as never)} />}
       </Card>
 
       <Chips<Tab>
@@ -368,11 +400,101 @@ export function LoanDetailScreen() {
         onChange={setTab}
         options={[
           { value: 'schedule', label: 'Calendario' },
+          ...(live ? [{ value: 'payments' as Tab, label: 'Pagos' }] : []),
           { value: 'log', label: 'Bitácora' },
         ]}
       />
 
-      {tab === 'schedule' ? (
+      {tab === 'payments' ? (
+        <Card>
+          <SectionTitle icon="receipt-outline">Pagos</SectionTitle>
+          {(pendingRev.data ?? []).map((a) => (
+            <View key={a.id} style={styles.box} testID={`pending-reversal-${a.payment_code}`}>
+              <Text style={styles.boxTitle}>
+                Reversa solicitada: {a.payment_code} ({formatMoney(a.payment_amount, currency)})
+              </Text>
+              <Muted>
+                Pidió {a.requested_by_name ?? '—'}
+                {a.payload?.reason ? ` · ${a.payload.reason}` : ''}
+              </Muted>
+              <PrimaryButton
+                label={busy ? 'Procesando…' : 'Aprobar reversa'}
+                disabled={busy}
+                onPress={() => run(async () => { await decideApproval(org.id, a.id, true, '', actionKey.current); return 'Reversa aprobada y aplicada.'; })}
+              />
+              <SecondaryButton
+                label="Rechazar"
+                tone="danger"
+                onPress={() =>
+                  reason.trim().length < 3
+                    ? setActionError('Escribe el motivo del rechazo en el campo Motivo de abajo.')
+                    : run(async () => { await decideApproval(org.id, a.id, false, reason, actionKey.current); return 'Solicitud rechazada.'; })
+                }
+              />
+            </View>
+          ))}
+          {payments.loading ? (
+            <ActivityIndicator color={colors.primary} />
+          ) : payments.error ? (
+            <ErrorText>{payments.error}</ErrorText>
+          ) : (payments.data?.length ?? 0) === 0 ? (
+            <EmptyState icon="receipt-outline" message="Todavía no hay pagos." />
+          ) : (
+            payments.data!.map((p: PaymentRow) => {
+              const isReversal = !!p.reverses_payment_id;
+              const canRevert = canRecord && !isReversal && !p.is_reversed && l.status !== 'cancelled';
+              return (
+                <View key={p.id} style={styles.logRow} testID={`payment-${p.code}`}>
+                  <Text style={[styles.logTitle, p.is_reversed && styles.struck]}>
+                    {p.code} · {PAYMENT_KIND_LABELS[p.kind]}
+                    {isReversal ? ' (reversa)' : ''}
+                  </Text>
+                  <Text style={styles.logSub}>
+                    {formatDate(p.value_date)} · {isReversal ? '−' : ''}
+                    {formatMoney(p.amount, currency)}
+                    {p.is_reversed ? ` · revertido (${p.reversed_by_code})` : ''}
+                    {p.reason ? ` · ${p.reason}` : ''}
+                  </Text>
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
+                    <View style={{ flex: 1 }}>
+                      <SecondaryButton label="Ver recibo" onPress={() => router.push(`/creditos/prestamos/recibo?id=${p.id}` as never)} />
+                    </View>
+                    {canRevert && (
+                      <View style={{ flex: 1 }}>
+                        <SecondaryButton label="Revertir pago" tone="danger" onPress={() => { setRevFor(revFor === p.id ? null : p.id); setReason(''); setActionError(null); }} />
+                      </View>
+                    )}
+                  </View>
+                  {revFor === p.id && (
+                    <View style={styles.box}>
+                      <Text style={styles.boxTitle}>{canReverseDirect ? 'Revertir pago' : 'Solicitar la reversa'} {p.code}</Text>
+                      <Muted>
+                        {canReverseDirect
+                          ? 'Se crea un asiento espejo y el saldo vuelve a como estaba. Queda registrado con tu motivo.'
+                          : 'Un propietario o administrador debe aprobar la reversa.'}
+                      </Muted>
+                      <Field label="Motivo *" value={reason} onChangeText={setReason} autoCapitalize="sentences" accessibilityLabel="Motivo de la reversa" />
+                      <ErrorText>{actionError}</ErrorText>
+                      <PrimaryButton
+                        label={busy ? 'Procesando…' : canReverseDirect ? 'Confirmar reversa' : 'Enviar solicitud'}
+                        disabled={busy || reason.trim().length < 3}
+                        onPress={() =>
+                          run(async () => {
+                            const r = await requestPaymentReversal(org.id, p.id, reason, actionKey.current);
+                            setRevFor(null);
+                            return r.status === 'reversed' ? `Pago ${p.code} revertido.` : 'Solicitud enviada: falta la aprobación de otra persona.';
+                          })
+                        }
+                      />
+                    </View>
+                  )}
+                </View>
+              );
+            })
+          )}
+          {revFor === null && <ErrorText>{actionError}</ErrorText>}
+        </Card>
+      ) : tab === 'schedule' ? (
         <Card>
           <SectionTitle icon="list-outline">Calendario de cuotas</SectionTitle>
           {sched.loading ? (
@@ -455,6 +577,7 @@ const styles = StyleSheet.create({
   cMoney: { width: 88, textAlign: 'right' },
   cStatus: { width: 120, paddingLeft: spacing.md },
   logRow: { paddingVertical: spacing.sm, borderTopWidth: 1, borderColor: colors.gridline },
+  struck: { textDecorationLine: 'line-through', color: colors.muted },
   logTitle: { fontFamily: fonts.bodySemibold, fontSize: 13.5, color: colors.textPrimary },
   logSub: { fontFamily: fonts.body, fontSize: 12, color: colors.muted },
 });

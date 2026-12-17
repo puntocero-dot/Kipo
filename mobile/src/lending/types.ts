@@ -508,6 +508,15 @@ export interface LoanDetail extends Omit<LoanSummary, 'principal_outstanding' | 
   pending_approval_id: string | null;
   disbursement_approved: boolean;
   currency: string;
+  // F4
+  closed_on: string | null;
+  principal_outstanding: string;
+  principal_paid_total: string;
+  interest_paid_total: string;
+  penalty_paid_total: string;
+  fee_paid_total: string;
+  payments_count: number;
+  last_payment_on: string | null;
 }
 
 export type InstallmentStatus = 'scheduled' | 'pending' | 'due_soon' | 'overdue' | 'paid' | 'superseded';
@@ -562,7 +571,29 @@ export interface LoanPosition {
   } | null;
   accrued_interest_current_period: string;
   payoff_amount: string;
-  late_clause: { late_interest_annual: string; grace_days: number; in_contract: boolean; org_switch_on: boolean; charged: boolean };
+  overdue_principal?: string;
+  overdue_interest?: string;
+  overdue_penalty?: string;
+  penalty_detail?: PenaltyDetailRow[];
+  late_clause: {
+    late_interest_annual: string;
+    grace_days: number;
+    in_contract: boolean;
+    org_switch_on: boolean;
+    enabled_on?: string | null;
+    charged: boolean;
+  };
+}
+
+export interface PenaltyDetailRow {
+  number: number;
+  due_date: string;
+  overdue_principal: string;
+  days_late: number;
+  accrued: string;
+  paid: string;
+  waived: string;
+  due: string;
 }
 
 export type DisbursementMethod = 'cash' | 'transfer' | 'deposit' | 'other';
@@ -640,3 +671,240 @@ export const LOAN_AUDIT_LABELS: Record<string, string> = {
   request_disbursement_approval: 'Aprobación de desembolso solicitada',
   decide_approval: 'Aprobación de desembolso decidida',
 };
+
+
+// ---------------------------------------------------------------------------
+// F4: pagos, reversas, cobros y mora
+// ---------------------------------------------------------------------------
+
+export type PaymentKind = 'installment' | 'prepayment' | 'payoff';
+export type PrepaymentMode = 'reduce_term' | 'reduce_installment';
+export type PaymentComponent = 'penalty' | 'fee' | 'interest' | 'principal';
+
+export const PAYMENT_KIND_LABELS: Record<PaymentKind, string> = {
+  installment: 'Pago de cuota',
+  prepayment: 'Abono a capital',
+  payoff: 'Liquidación',
+};
+
+export const PREPAYMENT_MODE_LABELS: Record<PrepaymentMode, string> = {
+  reduce_term: 'Reducir el plazo (menos cuotas)',
+  reduce_installment: 'Reducir la cuota (mismas fechas)',
+};
+
+export const PAYMENT_COMPONENT_LABELS: Record<PaymentComponent, string> = {
+  penalty: 'Mora',
+  fee: 'Comisión',
+  interest: 'Interés',
+  principal: 'Capital',
+};
+
+// Quién registra pagos y quién los revierte directamente / solo solicita.
+export const PAYMENT_RECORD_ROLES: OrgRole[] = ['owner', 'admin', 'officer', 'cashier'];
+export const PAYMENT_REVERSE_DIRECT_ROLES: OrgRole[] = ['owner', 'admin'];
+export const LATE_INTEREST_ROLES: OrgRole[] = ['owner'];
+
+export interface PaymentAllocation {
+  installment_id: string | null;
+  number: number | null;
+  due_date: string | null;
+  component: PaymentComponent;
+  amount: string;
+  is_capital_abono?: boolean;
+}
+
+export interface NewScheduleRow {
+  number: number;
+  due_date: string;
+  principal: string;
+  interest: string;
+  payment: string;
+  balance: string;
+}
+
+export interface NewSchedule {
+  start_number: number;
+  installments: NewScheduleRow[];
+  installments_before: number;
+  installments_after: number;
+  balance_before: string;
+  balance_after: string;
+  first_payment_before: string;
+  first_payment_after: string | null;
+  interest_split: {
+    period_start: string;
+    period_end: string;
+    period_days: number;
+    days_elapsed: number;
+    days_remaining: number;
+    accrued_old_balance: string;
+    on_new_balance: string;
+    interest_first_installment: string;
+    interest_first_installment_before: string;
+  };
+  interest_remaining_before: string;
+  interest_remaining_after: string;
+  interest_saved: string;
+  last_due_before: string;
+  last_due_after: string;
+}
+
+export interface PaymentTotals {
+  penalty: string;
+  fee: string;
+  interest: string;
+  principal: string;
+}
+
+// Respuesta de lending_api.preview_payment (el mismo reparto que record_payment)
+export interface PaymentPlan {
+  ok: boolean;
+  problem_code: string | null;
+  problem: string | null;
+  loan_id?: string;
+  loan_code?: string;
+  client_name?: string;
+  kind?: PaymentKind;
+  prepayment_mode?: PrepaymentMode | null;
+  amount?: string;
+  value_date?: string;
+  allocations?: PaymentAllocation[];
+  totals?: PaymentTotals;
+  to_due?: string;
+  to_advance?: string;
+  to_capital?: string;
+  principal_before?: string;
+  principal_after?: string;
+  payoff_before?: string;
+  closes_loan?: boolean;
+  converted_to_payoff?: boolean;
+  new_schedule?: NewSchedule | null;
+  next_installment?: { number: number; due_date: string; amount: string } | null;
+  lines?: { account: string; name: string; debit: string; credit: string }[];
+  position?: LoanPosition;
+}
+
+// Respuesta de lending_api.record_payment
+export interface PaymentResult {
+  payment_id: string;
+  code: string;
+  loan_id: string;
+  loan_code: string;
+  client_name: string;
+  kind: PaymentKind;
+  prepayment_mode: PrepaymentMode | null;
+  amount: string;
+  value_date: string;
+  allocations: PaymentAllocation[];
+  totals: PaymentTotals;
+  to_due: string;
+  to_advance: string;
+  to_capital: string;
+  principal_before: string;
+  principal_after: string;
+  closes_loan: boolean;
+  converted_to_payoff: boolean;
+  new_schedule: NewSchedule | null;
+  next_installment: { number: number; due_date: string; amount: string } | null;
+  entry_number: number;
+  cash_balance: string;
+  replayed: boolean;
+}
+
+// Fila de lending_api.v_payments
+export interface PaymentRow {
+  id: string;
+  org_id: string;
+  code: string;
+  seq: number;
+  loan_id: string;
+  loan_code: string;
+  client_id: string;
+  client_name: string;
+  amount: string;
+  signed_amount: string;
+  value_date: string;
+  method: DisbursementMethod;
+  reference: string | null;
+  kind: PaymentKind;
+  prepayment_mode: PrepaymentMode | null;
+  reverses_payment_id: string | null;
+  reverses_code: string | null;
+  is_reversed: boolean;
+  reversed_by_code: string | null;
+  reason: string | null;
+  self_approved: boolean;
+  penalty_amount: string;
+  fee_amount: string;
+  interest_amount: string;
+  principal_amount: string;
+  snapshot: {
+    as_of: string;
+    principal_outstanding: string;
+    payoff_amount: string;
+    penalty_due: string;
+    days_past_due: number;
+    next_installment: { number: number; due_date: string; amount: string } | null;
+    loan_status: string;
+    to_due?: string;
+    to_advance?: string;
+    to_capital?: string;
+    new_schedule?: Record<string, unknown> | null;
+  } | null;
+  created_at: string;
+  recorded_by_name: string | null;
+  entry_number: number | null;
+}
+
+// Fila de lending_api.v_payment_allocations
+export interface PaymentAllocationRow {
+  id: string;
+  payment_id: string;
+  installment_number: number | null;
+  installment_due_date: string | null;
+  component: PaymentComponent;
+  amount: string;
+  is_capital_abono: boolean;
+}
+
+export type CollectionBucket = 'overdue' | 'due_today' | 'due_soon';
+export const COLLECTION_BUCKET_LABELS: Record<CollectionBucket, string> = {
+  overdue: 'Vencidas',
+  due_today: 'Vencen hoy',
+  due_soon: 'Por vencer (7 días)',
+};
+
+// Fila de lending_api.v_collections_due
+export interface CollectionRow {
+  installment_id: string;
+  loan_id: string;
+  loan_code: string;
+  client_id: string;
+  client_name: string;
+  client_phone: string | null;
+  number: number;
+  due_date: string;
+  balance_due: string;
+  days_past_due: number;
+  days_until_due: number;
+  bucket: CollectionBucket;
+  created_by_name: string | null;
+}
+
+export interface ReversalResult {
+  status: 'reversed' | 'approval_requested';
+  payment_id: string;
+  code: string;
+  approval_id?: string;
+  schedule_restored?: boolean;
+  loan_reopened?: boolean;
+  replayed: boolean;
+}
+
+export interface PenaltyWaiverResult {
+  loan_id: string;
+  code: string;
+  waived: string;
+  penalty_due_after: string;
+  replayed: boolean;
+}

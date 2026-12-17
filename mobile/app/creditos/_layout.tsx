@@ -53,6 +53,11 @@ export default function CreditosLayout() {
         <Stack.Screen name="prestamos/nuevo" options={{ title: 'Nuevo préstamo' }} />
         <Stack.Screen name="prestamos/contrato" options={{ title: 'Plan de pagos' }} />
         <Stack.Screen name="prestamos/[id]" options={{ title: 'Préstamo' }} />
+        <Stack.Screen name="prestamos/pago" options={{ title: 'Registrar pago' }} />
+        <Stack.Screen name="prestamos/recibo" options={{ title: 'Recibo' }} />
+        <Stack.Screen name="prestamos/estado" options={{ title: 'Estado de cuenta' }} />
+        <Stack.Screen name="cobros" options={{ title: 'Cobros' }} />
+        <Stack.Screen name="mora" options={{ title: 'Interés moratorio' }} />
         <Stack.Screen name="socios/index" options={{ title: 'Socios' }} />
         <Stack.Screen name="socios/nuevo" options={{ title: 'Nuevo socio' }} />
         <Stack.Screen name="socios/editar" options={{ title: 'Editar socio' }} />
